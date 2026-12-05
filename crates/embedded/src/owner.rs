@@ -95,18 +95,32 @@ impl AdapterOwnerAdmission {
 pub struct AdapterDatabaseOwner {
     database: RwLock<Option<EmbeddedDatabase>>,
     admission: std::sync::Mutex<Option<AdapterOwnerAdmission>>,
+    /// Reaches running operations without the database lock, which a running query holds.
+    canceller: crate::OperationCanceller,
 }
 
 impl AdapterDatabaseOwner {
     pub fn new(database: EmbeddedDatabase, admission: AdapterOwnerAdmission) -> Self {
+        let canceller = database.canceller();
         Self {
             database: RwLock::new(Some(database)),
             admission: std::sync::Mutex::new(Some(admission)),
+            canceller,
         }
     }
 
+    /// Cancels one operation without waiting for the database lock. Returns false if the
+    /// operation has not started or has already completed.
+    pub fn cancel(&self, operation_id: &str) -> bool {
+        self.canceller.cancel(operation_id)
+    }
+
     /// Runs explicit close on the caller's worker and releases lifecycle capacity afterwards.
+    ///
+    /// Running operations are cancelled first: close needs exclusive access, and waiting for a
+    /// long query to finish on its own would make close (and every cancel behind it) unbounded.
     pub fn close(&self) -> Result<()> {
+        self.canceller.cancel_all();
         let (database, admission) = {
             let mut owner = self.database.write().map_err(|_| {
                 EmbeddedError::Configuration("embedded database owner is poisoned".into())
@@ -218,6 +232,91 @@ mod tests {
                 .with_embedding_policy(crate::EmbeddingPolicy::Disabled),
         )?
         .close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn close_cancels_a_running_query_instead_of_waiting_for_it()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::acceptance::TESTS.lock().unwrap();
+        let directory = tempfile::tempdir()?;
+        let database = EmbeddedDatabase::open(
+            crate::EmbeddedOptions::new(directory.path())
+                .with_embedding_policy(crate::EmbeddingPolicy::Disabled),
+        )?;
+        database.query(crate::Query::new("CREATE PROJECT busy"))?;
+        database.query(crate::Query::new(
+            "USE busy UNWIND range(1, 7) AS i CREATE (:N {i: i})",
+        ))?;
+        database.query(crate::Query::new(
+            "USE busy MATCH (a:N), (b:N) WHERE a.i <> b.i CREATE (a)-[:R]->(b)",
+        ))?;
+        let owner = std::sync::Arc::new(AdapterDatabaseOwner::new(
+            database,
+            AdapterOwnerAdmission::reserve()?,
+        ));
+        // Counting every trail of a complete seven-node digraph runs far longer than this test.
+        let runner = {
+            let owner = std::sync::Arc::clone(&owner);
+            std::thread::spawn(move || {
+                let guard = owner.read().unwrap();
+                guard.as_ref().unwrap().query_with_options(
+                    crate::Query::new("USE busy MATCH (a:N)-[*]->(b) RETURN count(b) AS c"),
+                    crate::OperationOptions {
+                        operation_id: Some("long".into()),
+                        timeout_ms: None,
+                    },
+                )
+            })
+        };
+        let waiting = std::time::Instant::now();
+        while !owner.cancel("long") {
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(10),
+                "query never started"
+            );
+            std::thread::yield_now();
+        }
+        // The probe above cancelled the first attempt only if it had started; close must not
+        // depend on that. Start a second long query and close while it runs.
+        let first = runner.join().unwrap();
+        assert!(first.is_err(), "a cancelled query must not report a result");
+        let runner = {
+            let owner = std::sync::Arc::clone(&owner);
+            std::thread::spawn(move || {
+                let guard = owner.read().unwrap();
+                guard.as_ref().unwrap().query_with_options(
+                    crate::Query::new("USE busy MATCH (a:N)-[*]->(b) RETURN count(b) AS c"),
+                    crate::OperationOptions {
+                        operation_id: Some("second".into()),
+                        timeout_ms: None,
+                    },
+                )
+            })
+        };
+        let waiting = std::time::Instant::now();
+        loop {
+            let active = owner.read().unwrap().as_ref().map_or(0, |database| {
+                database
+                    .status()
+                    .map_or(0, |status| status.active_operations)
+            });
+            if active > 0 {
+                break;
+            }
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(10),
+                "query never started"
+            );
+            std::thread::yield_now();
+        }
+        let closing = std::time::Instant::now();
+        owner.close()?;
+        assert!(
+            closing.elapsed() < std::time::Duration::from_secs(10),
+            "close waited for the running query instead of cancelling it"
+        );
+        assert!(runner.join().unwrap().is_err());
         Ok(())
     }
 }

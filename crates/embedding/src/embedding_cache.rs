@@ -14,7 +14,7 @@
 
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -79,11 +79,26 @@ impl EmbeddingCache {
     ///
     /// The location is an argument so each application can select its own storage.
     pub(super) fn open_in(directory: &Path, profile_hash: &str, width: usize) -> Option<Self> {
+        // Vectors are partly invertible representations of graph text, so the cache is private
+        // to the user like the model files beside it.
         std::fs::create_dir_all(directory).ok()?;
+        let _ = super::install::set_private_directory_mode(directory);
         let path = directory.join(format!("{profile_hash}.vectors"));
         Self::compact_if_oversized(&path, width);
-        Self::truncate_partial_tail(&path, width);
+        // Every process and instance sharing this file appends under the same OS lock. Mapping
+        // under it guarantees the mapping never covers an append that is still being written or
+        // a failed append that is about to be rolled back.
+        let file = lock_cache_file(&path).ok()?;
+        let record = KEY_BYTES + width * 4;
+        if let Ok(metadata) = file.metadata() {
+            let complete = metadata.len() / record as u64 * record as u64;
+            // A partial tail is a crash mid-append; holding the lock proves nobody is writing it.
+            if complete != metadata.len() {
+                let _ = file.set_len(complete);
+            }
+        }
         let (mapped, offsets) = Self::map_existing(&path, width);
+        drop(file);
         Some(Self {
             path,
             width,
@@ -92,22 +107,6 @@ impl EmbeddingCache {
             fresh_offsets: Mutex::new(HashMap::new()),
             append: Mutex::new(()),
         })
-    }
-
-    /// Remove a crash-partial tail before another append. Otherwise every later complete record
-    /// remains shifted behind the partial bytes and is invisible on reopen.
-    fn truncate_partial_tail(path: &Path, width: usize) {
-        let record = KEY_BYTES + width * 4;
-        let Ok(file) = OpenOptions::new().write(true).open(path) else {
-            return;
-        };
-        let Ok(metadata) = file.metadata() else {
-            return;
-        };
-        let complete = metadata.len() / record as u64 * record as u64;
-        if complete != metadata.len() {
-            let _ = file.set_len(complete);
-        }
     }
 
     /// Map the file and record where each key's vector starts.
@@ -135,31 +134,39 @@ impl EmbeddingCache {
 
     /// Drop the oldest records when the file has outgrown its bound.
     ///
-    /// Done at open, when nothing is mapped and no reader can be part-way through a record. The
-    /// rewrite goes to a sibling file and is renamed over the original, so an interrupted
-    /// compaction leaves the previous cache intact rather than a truncated one.
+    /// Done at open, under the append lock. The newest records are streamed to a sibling file
+    /// that is renamed over the original, so an interrupted compaction leaves the previous cache
+    /// intact and the whole file is never held in memory.
     ///
     /// Failure is silent by design: a cache that cannot be compacted is a cache that is too big,
     /// which is slow, and refusing to start over it would be worse.
     fn compact_if_oversized(path: &Path, width: usize) {
         let record = KEY_BYTES + width * 4;
-        let Ok(metadata) = std::fs::metadata(path) else {
+        let Ok(mut source) = lock_cache_file(path) else {
+            return;
+        };
+        let Ok(metadata) = source.metadata() else {
             return;
         };
         let held = metadata.len() as usize / record;
         if held <= MAX_CACHED_VECTORS {
             return;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
         // Keep the newest, which are at the end: the file is append-ordered.
         let keep_from = (held - MAX_CACHED_VECTORS) * record;
-        let end = held * record;
+        let keep = (MAX_CACHED_VECTORS * record) as u64;
         let temporary = path.with_extension("compacting");
-        if std::fs::write(&temporary, &bytes[keep_from..end]).is_ok() {
-            let _ = std::fs::rename(&temporary, path);
-        } else {
+        let copied = (|| -> std::io::Result<()> {
+            let mut target = private_create(&temporary)?;
+            source.seek(SeekFrom::Start(keep_from as u64))?;
+            let written = std::io::copy(&mut (&mut source).take(keep), &mut target)?;
+            if written != keep {
+                return Err(std::io::Error::other("cache shrank during compaction"));
+            }
+            target.sync_all()?;
+            std::fs::rename(&temporary, path)
+        })();
+        if copied.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
     }
@@ -173,35 +180,42 @@ impl EmbeddingCache {
         hasher.finalize().into()
     }
 
+    /// The vector recorded for `key`, if any.
+    ///
+    /// Every read checks the key stored in front of the vector. An offset that no longer
+    /// describes this key (a concurrent compaction replaced the file, for example) is a miss,
+    /// never another text's vector.
     pub(super) fn get(&self, key: &[u8; KEY_BYTES]) -> Option<Vec<f32>> {
-        if let (Some(mapped), Some(offset)) = (self.mapped.as_ref(), self.offsets.get(key)) {
-            let end = offset + self.width * 4;
-            if end <= mapped.len() {
-                return Some(
-                    mapped[*offset..end]
-                        .chunks_exact(4)
-                        .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                        .collect(),
-                );
-            }
-        }
-        let offset = *self.fresh_offsets.lock().ok()?.get(key)?;
-        let mut file = OpenOptions::new().read(true).open(&self.path).ok()?;
-        file.seek(SeekFrom::Start(offset as u64)).ok()?;
-        let mut bytes = vec![0_u8; self.width * 4];
-        file.read_exact(&mut bytes).ok()?;
-        Some(
+        let decode = |bytes: &[u8]| -> Vec<f32> {
             bytes
                 .chunks_exact(4)
                 .map(|value| f32::from_le_bytes([value[0], value[1], value[2], value[3]]))
-                .collect(),
-        )
+                .collect()
+        };
+        if let (Some(mapped), Some(offset)) = (self.mapped.as_ref(), self.offsets.get(key)) {
+            let end = offset + self.width * 4;
+            if *offset >= KEY_BYTES
+                && end <= mapped.len()
+                && mapped[offset - KEY_BYTES..*offset] == key[..]
+            {
+                return Some(decode(&mapped[*offset..end]));
+            }
+        }
+        let offset = *self.fresh_offsets.lock().ok()?.get(key)?;
+        let record_start = offset.checked_sub(KEY_BYTES)?;
+        let mut file = OpenOptions::new().read(true).open(&self.path).ok()?;
+        file.seek(SeekFrom::Start(record_start as u64)).ok()?;
+        let mut bytes = vec![0_u8; KEY_BYTES + self.width * 4];
+        file.read_exact(&mut bytes).ok()?;
+        (bytes[..KEY_BYTES] == key[..]).then(|| decode(&bytes[KEY_BYTES..]))
     }
 
     /// Record newly computed vectors on disk and retain only their offsets.
     ///
-    /// Appended in one write rather than one per vector, and a failed write is dropped: the vectors
-    /// are already correct in memory, and the only cost of losing them is encoding them again.
+    /// Appended in one write under the shared OS lock, which every process and instance using
+    /// this file takes, so offsets computed from the file length stay exact. A failed write is
+    /// rolled back to the previous end of file and otherwise dropped: the vectors are already
+    /// correct in memory, and the only cost of losing them is encoding them again.
     pub(super) fn put(&self, batch: &[([u8; KEY_BYTES], Vec<f32>)]) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
@@ -212,18 +226,20 @@ impl EmbeddingCache {
                 "the embedding cache append lock was poisoned",
             )
         })?;
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        else {
+        let Ok(mut file) = lock_cache_file(&self.path) else {
             return Ok(());
         };
-        let start = match file.metadata() {
-            Ok(metadata) => metadata.len() as usize,
-            Err(_) => return Ok(()),
-        };
         let record = KEY_BYTES + self.width * 4;
+        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+            return Ok(());
+        };
+        // A partial tail can only be a crash leftover while the lock is held; appending after it
+        // would shift every later record.
+        let complete = length / record as u64 * record as u64;
+        if complete != length && file.set_len(complete).is_err() {
+            return Ok(());
+        }
+        let start = complete as usize;
         let valid = batch
             .iter()
             .filter(|(_, vector)| vector.len() == self.width)
@@ -241,7 +257,16 @@ impl EmbeddingCache {
             }
             appended.push((*key, offset));
         }
-        if encoded.is_empty() || file.write_all(&encoded).is_err() || file.flush().is_err() {
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let written = file
+            .seek(SeekFrom::Start(complete))
+            .and_then(|_| file.write_all(&encoded))
+            .and_then(|()| file.flush());
+        if written.is_err() {
+            // Keep the file a flat array of whole records.
+            let _ = file.set_len(complete);
             return Ok(());
         }
         let mut fresh = self.fresh_offsets.lock().map_err(|_| {
@@ -260,6 +285,58 @@ impl EmbeddingCache {
             offsets.len() * (KEY_BYTES + size_of::<usize>())
         })
     }
+}
+
+/// Opens (creating it privately if needed) and exclusively locks the cache file at `path`.
+///
+/// A compaction may rename a new file over the path while this call waits for the lock, so the
+/// lock is retried until the locked file is the one the path names.
+fn lock_cache_file(path: &Path) -> std::io::Result<File> {
+    loop {
+        let file = private_open(path)?;
+        file.lock()?;
+        if names_same_file(&file, path)? {
+            return Ok(file);
+        }
+    }
+}
+
+fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    options
+}
+
+fn private_open(path: &Path) -> std::io::Result<File> {
+    let file = private_options().open(path)?;
+    let _ = super::install::set_private_file_mode(path);
+    Ok(file)
+}
+
+fn private_create(path: &Path) -> std::io::Result<File> {
+    let mut options = private_options();
+    options.truncate(true);
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn names_same_file(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = file.metadata()?;
+    let named = std::fs::metadata(path)?;
+    Ok(held.dev() == named.dev() && held.ino() == named.ino())
+}
+
+#[cfg(not(unix))]
+fn names_same_file(_: &File, _: &Path) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -404,5 +481,73 @@ mod tests {
 
         let reopened = EmbeddingCache::open_in(home.path(), profile, 4).expect("cache reopens");
         assert_eq!(reopened.get(&key), Some(vec![1.0, 2.0, 3.0, 4.0]));
+    }
+
+    /// Two instances sharing one file (two embedded databases, or a server and an SDK process)
+    /// append concurrently. Every read must return the vector written for that key.
+    #[test]
+    fn concurrent_instances_never_read_each_others_vectors() {
+        let home = tempfile::tempdir().expect("temp directory");
+        let profile = "test-profile-shared";
+        let width = 4;
+        let writer = |name: &'static str| {
+            let directory = home.path().to_path_buf();
+            std::thread::spawn(move || {
+                let cache = EmbeddingCache::open_in(&directory, profile, width).expect("opens");
+                let mut written = Vec::new();
+                for batch in 0..200 {
+                    let records = (0..3)
+                        .map(|item| {
+                            let text = format!("{name} {batch} {item}");
+                            let value = (batch * 3 + item) as f32;
+                            let vector = vec![value, value + 0.5, -value, 1.0];
+                            (EmbeddingCache::key(&text, width), vector)
+                        })
+                        .collect::<Vec<_>>();
+                    cache.put(&records).expect("put");
+                    written.extend(records);
+                }
+                for (key, vector) in &written {
+                    assert_eq!(
+                        cache.get(key).as_ref(),
+                        Some(vector),
+                        "{name} read a vector that was not written for its key"
+                    );
+                }
+                written
+            })
+        };
+        let first = writer("first");
+        let second = writer("second");
+        let mut all = first.join().expect("first writer");
+        all.extend(second.join().expect("second writer"));
+        let reopened = EmbeddingCache::open_in(home.path(), profile, width).expect("reopens");
+        for (key, vector) in &all {
+            assert_eq!(reopened.get(key).as_ref(), Some(vector));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().expect("temp directory");
+        let directory = home.path().join("embeddings");
+        std::fs::create_dir_all(&directory).expect("directory");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen directory");
+        let cache = EmbeddingCache::open_in(&directory, "test-profile-private", 4).expect("opens");
+        cache
+            .put(&[(EmbeddingCache::key("secret", 4), vec![1.0, 2.0, 3.0, 4.0])])
+            .expect("put");
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&directory.join("test-profile-private.vectors")), 0o600);
     }
 }

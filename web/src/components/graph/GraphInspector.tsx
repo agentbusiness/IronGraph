@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { GraphEdge, GraphNode } from '../../types';
 import { formatValue, nodeDisplayLabel } from '../../lib/format';
 import {
@@ -133,7 +133,7 @@ function Relationships({ adjacent }: { adjacent: AdjacentType[] }) {
  * height, so a node arrives with its kind, its identity, everything it is attached to in this
  * result, and every property it carries — and the plot stays uncovered underneath.
  */
-export function GraphInspector({
+function GraphInspectorView({
   selection,
   nodes,
   edges,
@@ -146,7 +146,7 @@ export function GraphInspector({
   onSelect,
   onExpand,
 }: Props) {
-  const byId = nodeIndex(nodes);
+  const byId = useMemo(() => nodeIndex(nodes), [nodes]);
   const node = selection?.kind === 'node' ? byId.get(selection.id) : undefined;
   const edge = selection?.kind === 'edge' ? edges.find((candidate) => candidate.id === selection.id) : undefined;
   const cluster = selection?.kind === 'cluster' ? selection : undefined;
@@ -334,3 +334,6 @@ function Endpoint({ node, id, color, onSelect }: {
     </button>
   );
 }
+
+/** Memoized for the same reason as the result view: editor keystrokes must not re-index the plot. */
+export const GraphInspector = memo(GraphInspectorView);

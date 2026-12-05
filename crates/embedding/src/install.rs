@@ -27,10 +27,41 @@ pub const DEFAULT_EMBEDDING_CONFIG_FILE: &str = "config.json";
 pub const DEFAULT_EMBEDDING_TOKENIZER_FILE: &str = "tokenizer.json";
 const MODEL_BASE: &str = "https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/c721113d59a1d91b447450324f51c4b3332c924a/";
 const MAX_REDIRECTS: usize = 8;
+
+/// Expected size and SHA-256 of one installed model artifact.
+#[derive(Clone, Copy, Debug)]
+struct PinnedArtifact {
+    file_name: &'static str,
+    bytes: u64,
+    sha256: &'static str,
+}
+
+/// The exact files of the pinned model revision. Sizes and digests come from the model
+/// repository at `DEFAULT_EMBEDDING_REVISION` (Git LFS object IDs for the weights and tokenizer;
+/// the configuration's Git blob ID was checked against the same content). An artifact that does
+/// not match is never loaded: a cached copy is replaced and a download is retried from scratch.
+const PINNED_ARTIFACTS: [PinnedArtifact; 3] = [
+    PinnedArtifact {
+        file_name: DEFAULT_EMBEDDING_MODEL_FILE,
+        bytes: 211_952_896,
+        sha256: "5db74812b69eb6c17845f5ecaab533e6e0816877fcf9639a25dd187862d0e885",
+    },
+    PinnedArtifact {
+        file_name: DEFAULT_EMBEDDING_CONFIG_FILE,
+        bytes: 1_207,
+        sha256: "950f344b034bb96a6ac3da045b1cd5ba037c08d8e4978471d407324622f8878e",
+    },
+    PinnedArtifact {
+        file_name: DEFAULT_EMBEDDING_TOKENIZER_FILE,
+        bytes: 34_363_442,
+        sha256: "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392",
+    },
+];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Download progress is reported from HTTP metadata, without checksumming model files.
+/// Download progress is reported from HTTP metadata; every completed artifact is then checked
+/// against its pinned size and SHA-256 before it is installed.
 #[derive(Clone, Debug, Default)]
 pub struct ProgressSink {
     written: Arc<AtomicU64>,
@@ -119,37 +150,36 @@ pub fn ensure_default_embedding_model_with_storage(
     storage: &crate::EmbeddingStorage,
     progress: &ModelInstallProgress,
 ) -> Result<EmbeddingModelArtifacts> {
+    ensure_pinned_model_with_storage(storage, progress, &PINNED_ARTIFACTS)
+}
+
+fn ensure_pinned_model_with_storage(
+    storage: &crate::EmbeddingStorage,
+    progress: &ModelInstallProgress,
+    pins: &[PinnedArtifact; 3],
+) -> Result<EmbeddingModelArtifacts> {
     let root = storage.model_directory()?;
     let family = root.join("hotchpotch-bekko-embedding-v1-a8m");
     ensure_private_hierarchy(&root)?;
     ensure_private_hierarchy(&family)?;
-    install_in(&family.join(DEFAULT_EMBEDDING_REVISION), progress)
+    install_in(&family.join(DEFAULT_EMBEDDING_REVISION), progress, pins)
 }
 fn install_in(
     directory: &Path,
     progress: &ModelInstallProgress,
+    pins: &[PinnedArtifact; 3],
 ) -> Result<EmbeddingModelArtifacts> {
+    let [model, config, tokenizer] = pins;
     Ok(EmbeddingModelArtifacts {
-        model_safetensors: install_tracked(
-            directory,
-            DEFAULT_EMBEDDING_MODEL_FILE,
-            &progress.model,
-        )?,
-        model_config_json: install_tracked(
-            directory,
-            DEFAULT_EMBEDDING_CONFIG_FILE,
-            &progress.config,
-        )?,
-        tokenizer_json: install_tracked(
-            directory,
-            DEFAULT_EMBEDDING_TOKENIZER_FILE,
-            &progress.tokenizer,
-        )?,
+        model_safetensors: install_tracked(directory, model, &progress.model)?,
+        model_config_json: install_tracked(directory, config, &progress.config)?,
+        tokenizer_json: install_tracked(directory, tokenizer, &progress.tokenizer)?,
         profile: default_profile()?,
         maximum_input_tokens: 8_192,
     })
 }
-fn install_tracked(directory: &Path, file_name: &str, sink: &ProgressSink) -> Result<PathBuf> {
+fn install_tracked(directory: &Path, pin: &PinnedArtifact, sink: &ProgressSink) -> Result<PathBuf> {
+    let file_name = pin.file_name;
     sink.check()?;
     ensure_private_hierarchy(directory)?;
     let lock = open_private_rw(&directory.join(".install.lock"), false)?;
@@ -173,46 +203,105 @@ fn install_tracked(directory: &Path, file_name: &str, sink: &ProgressSink) -> Re
                 )));
             }
             set_private_file_mode(&final_path)?;
-            sink.set(metadata.len());
-            sink.total.store(metadata.len(), Ordering::Relaxed);
-            return Ok(final_path);
+            if artifact_matches(&final_path, pin, sink)? {
+                sink.set(metadata.len());
+                sink.total.store(metadata.len(), Ordering::Relaxed);
+                return Ok(final_path);
+            }
+            // A truncated, corrupted, or substituted copy is replaced, never loaded.
+            tracing::warn!(
+                file = file_name,
+                "cached model artifact failed verification; downloading it again"
+            );
+            fs::remove_file(&final_path)
+                .map_err(|error| embedding_io("removing an unverified model artifact", error))?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(embedding_io("reading cached model metadata", error)),
     }
     let partial_path = directory.join(format!("{file_name}.part"));
     let mut partial = open_private_rw(&partial_path, false)?;
-    let existing = partial
-        .metadata()
-        .map_err(|error| embedding_io("reading partial model metadata", error))?
-        .len();
-    partial
-        .seek(SeekFrom::Start(existing))
-        .map_err(|error| embedding_io("seeking the partial model", error))?;
-    sink.set(existing);
-    download_from(
-        &format!("{MODEL_BASE}{file_name}?download=true"),
-        existing,
-        &mut partial,
-        sink,
-    )?;
-    sink.check()?;
-    let length = partial
-        .metadata()
-        .map_err(|error| embedding_io("reading downloaded model metadata", error))?
-        .len();
-    if length == 0 {
-        return Err(embedding_unavailable("downloaded model artifact is empty"));
-    }
-    partial
-        .sync_all()
-        .map_err(|error| embedding_io("syncing the downloaded model", error))?;
+    // A resumed transfer is only trusted after the complete file verifies; if it does not, the
+    // download restarts once from the first byte.
+    let mut restarted = false;
+    let length = loop {
+        let mut existing = partial
+            .metadata()
+            .map_err(|error| embedding_io("reading partial model metadata", error))?
+            .len();
+        if existing > pin.bytes {
+            // A stale partial longer than the artifact can never complete by resuming.
+            partial
+                .set_len(0)
+                .map_err(|error| embedding_io("restarting an oversized partial model", error))?;
+            existing = 0;
+        }
+        partial
+            .seek(SeekFrom::Start(existing))
+            .map_err(|error| embedding_io("seeking the partial model", error))?;
+        sink.set(existing);
+        if existing < pin.bytes {
+            download_from(
+                &format!("{MODEL_BASE}{file_name}?download=true"),
+                existing,
+                &mut partial,
+                sink,
+            )?;
+        }
+        sink.check()?;
+        partial
+            .sync_all()
+            .map_err(|error| embedding_io("syncing the downloaded model", error))?;
+        if artifact_matches(&partial_path, pin, sink)? {
+            break pin.bytes;
+        }
+        if restarted {
+            return Err(embedding_unavailable(format!(
+                "downloaded model artifact {file_name} does not match its pinned SHA-256"
+            )));
+        }
+        tracing::warn!(
+            file = file_name,
+            "downloaded model artifact failed verification; restarting the download"
+        );
+        restarted = true;
+        partial
+            .set_len(0)
+            .map_err(|error| embedding_io("restarting an unverified model download", error))?;
+    };
     drop(partial);
     fs::rename(&partial_path, &final_path)
         .map_err(|error| embedding_io("installing the downloaded model", error))?;
     sync_directory(directory)?;
     sink.total.store(length, Ordering::Relaxed);
     Ok(final_path)
+}
+
+/// True when the file at `path` has exactly the pinned size and SHA-256.
+fn artifact_matches(path: &Path, pin: &PinnedArtifact, sink: &ProgressSink) -> Result<bool> {
+    use sha2::{Digest as _, Sha256};
+    let mut file = File::open(path)
+        .map_err(|error| embedding_io("opening a model artifact to verify", error))?;
+    let length = file
+        .metadata()
+        .map_err(|error| embedding_io("reading model artifact metadata", error))?
+        .len();
+    if length != pin.bytes {
+        return Ok(false);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        sink.check()?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| embedding_io("reading a model artifact to verify", error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()) == pin.sha256)
 }
 
 fn download_from(
@@ -691,25 +780,25 @@ fn open_private_rw(path: &Path, truncate: bool) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn set_private_directory_mode(path: &Path) -> Result<()> {
+pub(super) fn set_private_directory_mode(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|error| embedding_io("setting private model directory permissions", error))
 }
 
 #[cfg(not(unix))]
-fn set_private_directory_mode(_: &Path) -> Result<()> {
+pub(super) fn set_private_directory_mode(_: &Path) -> Result<()> {
     // The model cache inherits the current user's home-directory access controls.
     Ok(())
 }
 
 #[cfg(unix)]
-fn set_private_file_mode(path: &Path) -> Result<()> {
+pub(super) fn set_private_file_mode(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|error| embedding_io("setting private model file permissions", error))
 }
 
 #[cfg(not(unix))]
-fn set_private_file_mode(_: &Path) -> Result<()> {
+pub(super) fn set_private_file_mode(_: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -747,6 +836,64 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// Expectations matching fake artifact contents, so tests never reach the network.
+    fn pins_for(contents: [&[u8]; 3]) -> [PinnedArtifact; 3] {
+        use sha2::{Digest as _, Sha256};
+        let mut pins = PINNED_ARTIFACTS;
+        for (pin, content) in pins.iter_mut().zip(contents) {
+            pin.bytes = content.len() as u64;
+            pin.sha256 = Box::leak(format!("{:x}", Sha256::digest(content)).into_boxed_str());
+        }
+        pins
+    }
+
+    #[test]
+    fn artifacts_must_match_their_pinned_size_and_digest() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("artifact");
+        fs::write(&path, b"weights")?;
+        let [pin, ..] = pins_for([b"weights", b"", b""]);
+        let sink = ProgressSink::default();
+        assert!(artifact_matches(&path, &pin, &sink)?);
+        fs::write(&path, b"weightz")?;
+        assert!(
+            !artifact_matches(&path, &pin, &sink)?,
+            "same size, other content"
+        );
+        fs::write(&path, b"weights!")?;
+        assert!(!artifact_matches(&path, &pin, &sink)?, "other size");
+        Ok(())
+    }
+
+    #[test]
+    fn a_complete_verified_partial_installs_without_network() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("config.json.part"), b"{}")?;
+        let [_, pin, _] = pins_for([b"", b"{}", b""]);
+        let installed = install_tracked(directory.path(), &pin, &ProgressSink::default())?;
+        assert_eq!(fs::read(&installed)?, b"{}");
+        assert!(!directory.path().join("config.json.part").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_digests_describe_the_pinned_revision_files() {
+        let names = PINNED_ARTIFACTS.map(|pin| pin.file_name);
+        assert_eq!(
+            names,
+            [
+                DEFAULT_EMBEDDING_MODEL_FILE,
+                DEFAULT_EMBEDDING_CONFIG_FILE,
+                DEFAULT_EMBEDDING_TOKENIZER_FILE
+            ]
+        );
+        for pin in PINNED_ARTIFACTS {
+            assert_eq!(pin.sha256.len(), 64);
+            assert!(pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(pin.bytes > 0);
+        }
+    }
+
     #[test]
     fn application_paths_install_and_reuse_models_outside_the_shared_home() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -767,9 +914,10 @@ mod tests {
             ] {
                 fs::write(model_directory.join(file), app.as_bytes())?;
             }
-            let artifacts = ensure_default_embedding_model_with_storage(
+            let artifacts = ensure_pinned_model_with_storage(
                 &storage,
                 &ModelInstallProgress::default(),
+                &pins_for([app.as_bytes(); 3]),
             )?;
             assert_eq!(
                 artifacts.model_safetensors,
@@ -798,7 +946,11 @@ mod tests {
         ] {
             fs::write(directory.path().join(name), b"cached artifact")?;
         }
-        let artifacts = install_in(directory.path(), &progress)?;
+        let artifacts = install_in(
+            directory.path(),
+            &progress,
+            &pins_for([b"cached artifact".as_slice(); 3]),
+        )?;
         assert_eq!(artifacts.profile, default_profile()?);
         assert_eq!(progress.written(), 45);
         assert_eq!(progress.total_bytes(), 45);
@@ -882,12 +1034,8 @@ mod tests {
         let path = directory.path().to_owned();
         let (send, receive) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            send.send(install_tracked(
-                &path,
-                DEFAULT_EMBEDDING_CONFIG_FILE,
-                &worker_sink,
-            ))
-            .unwrap();
+            send.send(install_tracked(&path, &PINNED_ARTIFACTS[1], &worker_sink))
+                .unwrap();
         });
         sink.cancellation.cancel();
         let result = receive.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -912,7 +1060,7 @@ mod tests {
         assert!(
             install_tracked(
                 directory.path(),
-                DEFAULT_EMBEDDING_MODEL_FILE,
+                &PINNED_ARTIFACTS[0],
                 &ProgressSink::default()
             )
             .is_err()

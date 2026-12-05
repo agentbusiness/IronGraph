@@ -53,6 +53,7 @@ pub fn contains_aggregate(expression: &Expression) -> bool {
 /// map/list literal therefore produces a malformed device packet — the Metal segmented graph program
 /// rejects it at runtime (`CorruptStorage`, status 23). Such plans must decline the resident path and
 /// fall back to host execution, which evaluates the container inline and answers correctly.
+#[cfg(feature = "legacy-graph")]
 pub fn aggregate_nested_in_container_literal(expression: &Expression) -> bool {
     match expression {
         Expression::Map(_) | Expression::List(_) if contains_aggregate(expression) => true,
@@ -493,7 +494,7 @@ fn visit_children(expression: &Expression, predicate: impl Fn(&Expression) -> bo
     children(expression).into_iter().any(predicate)
 }
 
-fn children(expression: &Expression) -> Vec<&Expression> {
+pub(crate) fn children(expression: &Expression) -> Vec<&Expression> {
     match expression {
         Expression::Property(value, _) | Expression::Unary { operand: value, .. } => vec![value],
         Expression::List(values) => values.iter().collect(),
@@ -591,6 +592,7 @@ mod tests {
         assert!(validate_aggregate_nesting(&nested).is_err());
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn container_nested_aggregate_is_detected_but_top_level_aggregate_is_not() {
         let count_b = || Expression::Function {

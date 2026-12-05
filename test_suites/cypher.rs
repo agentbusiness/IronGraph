@@ -18,6 +18,8 @@ mod cypher_collected_entity_mutation_cpu;
 mod cypher_comparison_chain_parser;
 #[path = "../tests/cypher_comprehension_aggregation_binding.rs"]
 mod cypher_comprehension_aggregation_binding;
+#[path = "../tests/cypher_correctness_regressions.rs"]
+mod cypher_correctness_regressions;
 #[path = "../tests/cypher_delete_constraint_semantics.rs"]
 mod cypher_delete_constraint_semantics;
 #[path = "../tests/cypher_delete_tck_semantics_cpu.rs"]

@@ -191,6 +191,11 @@ pub struct FanoutStatistics {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatisticsSnapshot {
     pub graph_revision: u64,
+    /// Changes only when the statistics a plan was costed with change materially: a resample, or
+    /// any node, relationship, label, or relationship-type count crossing a power of two. Plans
+    /// are cached per epoch rather than per write; results never depend on the plan, and runtime
+    /// cardinality checkpoints still re-plan on larger drift.
+    pub optimizer_epoch: u64,
     pub sampled_graph_revision: Option<u64>,
     sampled_node_counts: [u64; LAYER_COUNT],
     sampled_edge_counts: [u64; LAYER_COUNT],
@@ -347,7 +352,44 @@ impl StatisticsSnapshot {
             ),
             online_indexes: Arc::new(online_indexes),
             temporal: Arc::new(temporal),
+            optimizer_epoch: 0,
         }
+        .with_optimizer_epoch()
+    }
+
+    /// Recomputes `optimizer_epoch` from the current counts and sampling revision.
+    fn with_optimizer_epoch(mut self) -> Self {
+        self.optimizer_epoch = self.compute_optimizer_epoch();
+        self
+    }
+
+    fn compute_optimizer_epoch(&self) -> u64 {
+        // Log2 bucket: 0 for zero, otherwise the bit length.
+        let bucket = |count: u64| u64::from(u64::BITS - count.leading_zeros());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(
+            &self
+                .sampled_graph_revision
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for count in self.node_counts.iter().chain(self.edge_counts.iter()) {
+            hasher.update(&bucket(*count).to_le_bytes());
+        }
+        for counts in [&self.label_counts, &self.relationship_counts] {
+            for (id, layers) in counts.0.entries() {
+                hasher.update(&id.to_le_bytes());
+                for count in layers {
+                    hasher.update(&bucket(count).to_le_bytes());
+                }
+            }
+        }
+        let digest = hasher.finalize();
+        let mut epoch = [0_u8; 8];
+        epoch.copy_from_slice(&digest.as_bytes()[..8]);
+        // The top bit keeps an epoch disjoint from a raw graph revision, which plan keys use when
+        // no statistics snapshot is published.
+        u64::from_le_bytes(epoch) | (1 << 63)
     }
 
     /// Builds a bounded planning summary without reading canonical rows. Counts are exact; no
@@ -393,6 +435,7 @@ impl StatisticsSnapshot {
                     .saturating_mul(graph.edge_count() as u64),
             )
             .saturating_add(self.sampled_derived_bytes);
+        self.optimizer_epoch = self.compute_optimizer_epoch();
     }
 
     /// Binds one statistics snapshot to the physical capability set used for this plan. The
@@ -1088,6 +1131,50 @@ mod tests {
         let duplicates = NumericHistogram::from_sorted_sample(&[1.0, 1.0, 2.0, 2.0]);
         assert_eq!(duplicates.range_fraction(1.0, false, false), Some(0.5));
         assert_eq!(duplicates.range_fraction(1.0, true, false), Some(1.0));
+        Ok(())
+    }
+
+    #[test]
+    fn optimizer_epoch_moves_only_when_a_count_crosses_a_power_of_two() -> crate::Result<()> {
+        let graph = GraphStore::default();
+        let label = graph.catalog_mut().intern_label("N")?;
+        let insert = |id: u64| {
+            graph.insert_node(NodeInput {
+                id: NodeId(id),
+                layer: Layer::Observed,
+                revision: id,
+                labels: vec![label],
+                properties: Vec::new(),
+            })
+        };
+        for id in 1..=5 {
+            insert(id)?;
+        }
+        let mut statistics = StatisticsSnapshot::collect(&graph);
+        let first = statistics.optimizer_epoch;
+        assert_ne!(
+            first,
+            graph.revision(),
+            "an epoch must never equal a raw revision"
+        );
+        // 5 -> 7 nodes stays in the same bucket: cached plans remain valid.
+        for id in 6..=7 {
+            insert(id)?;
+            statistics.refresh_counts(&graph, statistics.index_generation);
+            assert_eq!(statistics.optimizer_epoch, first, "after node {id}");
+        }
+        assert_ne!(statistics.graph_revision, 5);
+        // The eighth node crosses a power of two and moves the epoch.
+        insert(8)?;
+        statistics.refresh_counts(&graph, statistics.index_generation);
+        assert_ne!(statistics.optimizer_epoch, first);
+        // A resample always moves it, even with identical counts.
+        let resampled = StatisticsSnapshot::collect(&graph);
+        let refreshed = statistics.optimizer_epoch;
+        assert_eq!(resampled.node_counts, statistics.node_counts);
+        if resampled.sampled_graph_revision != statistics.sampled_graph_revision {
+            assert_ne!(resampled.optimizer_epoch, refreshed);
+        }
         Ok(())
     }
 }

@@ -22,11 +22,6 @@ pub struct NdjsonSender<T> {
 }
 
 impl<T: serde::Serialize + Send + 'static> NdjsonSender<T> {
-    /// Completes when the response body/receiver has been dropped by the client.
-    pub async fn closed(&self) {
-        self.sender.closed().await;
-    }
-
     pub async fn send(&self, value: T) -> Result<()> {
         let permit =
             self.sender.clone().reserve_owned().await.map_err(|_| {

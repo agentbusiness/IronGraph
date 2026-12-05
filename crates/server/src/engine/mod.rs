@@ -26,6 +26,7 @@ pub use credential::{
 };
 pub use execution_class::ExecutionClass;
 pub use identity::{NodeIdentity, NodeIdentityPublic, ProcessId, StoreFingerprint, StoreId};
+pub(crate) use runtime::on_writer_thread;
 pub use runtime::{SequencerPosition, WriteRuntime};
 pub use security::SecurityState;
 pub use wait::ApplicationWait;

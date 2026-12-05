@@ -69,8 +69,13 @@ pub struct LocalEmbeddingModel {
     artifacts: EmbeddingModelArtifacts,
     resolved_device: ResolvedComputeDevice,
     warmed: AtomicBool,
+    /// Device state: weights and the one forward in flight. Tokenization never takes this lock.
     #[cfg(feature = "accelerator")]
     inner: Mutex<LoadedEmbeddingModel>,
+    /// The tokenizer is immutable and `Sync`, so tokenizing a large document runs beside an
+    /// interactive query's forward instead of holding the encoder for seconds.
+    #[cfg(feature = "accelerator")]
+    tokenizer: tokenizers::Tokenizer,
     #[cfg(feature = "accelerator")]
     governor: RwLock<Option<DeviceMemoryGovernor>>,
     /// Vectors already computed for this profile, kept on disk between runs. `None` when the cache
@@ -126,9 +131,7 @@ impl QueryEmbeddingCache {
 #[cfg(feature = "accelerator")]
 struct LoadedEmbeddingModel {
     model: Encoder,
-    tokenizer: tokenizers::Tokenizer,
     device: candle_core::Device,
-    maximum_input_tokens: usize,
 }
 
 #[cfg(feature = "accelerator")]
@@ -200,7 +203,7 @@ impl LocalEmbeddingModel {
             let selected = device::select_device(device)?;
             let selected_gpu = selected.identity.backend != BackendKind::Cpu;
             let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load_on_device(&artifacts, &config, tokenizer.clone(), selected)
+                load_on_device(&artifacts, &config, &tokenizer, selected)
             }))
             .unwrap_or_else(|_| {
                 Err(Error::new(
@@ -215,7 +218,7 @@ impl LocalEmbeddingModel {
                     load_on_device(
                         &artifacts,
                         &config,
-                        tokenizer,
+                        &tokenizer,
                         device::select_device(EmbeddingDevice::Cpu)?,
                     )?
                 }
@@ -236,6 +239,7 @@ impl LocalEmbeddingModel {
                 resolved_device,
                 warmed: AtomicBool::new(false),
                 inner: Mutex::new(loaded),
+                tokenizer,
                 governor: RwLock::new(None),
                 cache: super::embedding_cache::EmbeddingCache::open_in(
                     &cache_directory,
@@ -379,15 +383,15 @@ impl LocalEmbeddingModel {
             // entirely padding — slower than doing them one at a time. Sorted by length, each
             // batch is nearly square, and batches are closed on total padded area rather than on a
             // fixed count so a few long rows never build a large one.
-            let mut rows: Vec<(usize, (Vec<u32>, Vec<u32>))> = {
-                let loaded = self.inner.lock();
-                let mut rows = Vec::with_capacity(work_texts.len());
-                for (index, text) in work_texts.iter().enumerate() {
-                    ensure_embedding_not_cancelled(is_cancelled)?;
-                    rows.push((index, tokenize_for(&loaded, text)?));
-                }
-                rows
-            };
+            let maximum_input_tokens = self.artifacts.maximum_input_tokens;
+            let mut rows: Vec<(usize, (Vec<u32>, Vec<u32>))> = Vec::with_capacity(work_texts.len());
+            for (index, text) in work_texts.iter().enumerate() {
+                ensure_embedding_not_cancelled(is_cancelled)?;
+                rows.push((
+                    index,
+                    tokenize_for(&self.tokenizer, maximum_input_tokens, text)?,
+                ));
+            }
             rows.sort_by_key(|(_, (ids, _))| ids.len());
 
             // Batch row indices address the deduplicated work set, not the original input. Using
@@ -513,7 +517,9 @@ impl LocalEmbeddingModel {
                 return Ok(hit);
             }
             let governor = self.governor.read().clone();
-            let vector = embed_loaded(&self.inner.lock(), text, governor.as_ref())?;
+            let (ids, attention) =
+                tokenize_for(&self.tokenizer, self.artifacts.maximum_input_tokens, text)?;
+            let vector = embed_loaded(&self.inner.lock(), &ids, &attention, governor.as_ref())?;
             if purpose == EmbeddingPurpose::Query {
                 self.query_cache.lock().insert(text, &vector);
             }
@@ -653,8 +659,7 @@ impl TextEmbedding for LocalEmbeddingModel {
     fn index_windows(&self, text: &str) -> Result<Vec<String>> {
         #[cfg(feature = "accelerator")]
         {
-            let loaded = self.inner.lock();
-            rolling_embedding_windows(&loaded, text)
+            rolling_embedding_windows(&self.tokenizer, text)
         }
         #[cfg(not(feature = "accelerator"))]
         {
@@ -665,8 +670,7 @@ impl TextEmbedding for LocalEmbeddingModel {
     fn query_windows(&self, text: &str) -> Result<Vec<String>> {
         #[cfg(feature = "accelerator")]
         {
-            let loaded = self.inner.lock();
-            rolling_embedding_windows(&loaded, text)
+            rolling_embedding_windows(&self.tokenizer, text)
         }
         #[cfg(not(feature = "accelerator"))]
         {
@@ -695,25 +699,31 @@ impl TextEmbedding for LocalEmbeddingModel {
 /// encoder inputs only: the semantic row key retains the original graph owner and its window
 /// number, and model-visible memory is materialised from that complete owner.
 #[cfg(feature = "accelerator")]
-fn rolling_embedding_windows(loaded: &LoadedEmbeddingModel, text: &str) -> Result<Vec<String>> {
+fn rolling_embedding_windows(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Vec<String>> {
     const WINDOW_CONTENT_TOKENS: usize = 400;
     const WINDOW_OVERLAP_TOKENS: usize = 64;
 
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let complete = loaded.tokenizer.encode(text, true).map_err(|error| {
-        Error::new(
-            ErrorCode::EmbeddingUnavailable,
-            format!("embedding tokenization failed: {error}"),
-        )
-    })?;
-    if complete.len() <= EMBEDDING_WINDOW_TOKENS {
+    // Scoped so the first full encoding is freed before the second one is built: each holds
+    // ids, masks, offsets and a string per token, which for a large document is most of its size.
+    let fits = tokenizer
+        .encode(text, true)
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::EmbeddingUnavailable,
+                format!("embedding tokenization failed: {error}"),
+            )
+        })?
+        .len()
+        <= EMBEDDING_WINDOW_TOKENS;
+    if fits {
         return Ok(vec![text.to_owned()]);
     }
 
     // Byte offsets preserve source text exactly. The final fit check includes special tokens.
-    let encoding = loaded.tokenizer.encode(text, false).map_err(|error| {
+    let encoding = tokenizer.encode(text, false).map_err(|error| {
         Error::new(
             ErrorCode::EmbeddingUnavailable,
             format!("embedding tokenization failed: {error}"),
@@ -744,7 +754,7 @@ fn rolling_embedding_windows(loaded: &LoadedEmbeddingModel, text: &str) -> Resul
                 && text.is_char_boundary(end_byte)
             {
                 let candidate = &text[start_byte..end_byte];
-                let tokens = loaded.tokenizer.encode(candidate, true).map_err(|error| {
+                let tokens = tokenizer.encode(candidate, true).map_err(|error| {
                     Error::new(
                         ErrorCode::EmbeddingUnavailable,
                         format!("embedding tokenization failed: {error}"),
@@ -790,7 +800,7 @@ fn validate_artifact_contract(artifacts: &EmbeddingModelArtifacts) -> Result<()>
 fn load_on_device(
     artifacts: &EmbeddingModelArtifacts,
     config: &EncoderConfig,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: &tokenizers::Tokenizer,
     selected: crate::gpu::ResolvedCandleDevice,
 ) -> Result<(LoadedEmbeddingModel, ResolvedComputeDevice)> {
     let _gate = irongraph_gpu::lock_metal_device(&selected.device);
@@ -813,39 +823,20 @@ fn load_on_device(
     Ok((
         LoadedEmbeddingModel {
             model,
-            tokenizer,
             device: selected.device,
-            maximum_input_tokens: artifacts.maximum_input_tokens,
         },
         selected.identity,
     ))
 }
 
 #[cfg(feature = "accelerator")]
+/// One forward over an already tokenized, bounded row (see [`tokenize_for`]).
 fn embed_loaded(
     loaded: &LoadedEmbeddingModel,
-    text: &str,
+    ids: &[u32],
+    attention: &[u32],
     governor: Option<&DeviceMemoryGovernor>,
 ) -> Result<Vec<f32>> {
-    let encoding = loaded.tokenizer.encode(text, true).map_err(|error| {
-        Error::new(
-            ErrorCode::EmbeddingUnavailable,
-            format!("embedding tokenization failed: {error}"),
-        )
-    })?;
-    let bounded = bound_embedding_input(
-        encoding.get_ids(),
-        encoding.get_attention_mask(),
-        loaded.maximum_input_tokens,
-    )?;
-    let ids = bounded.ids.as_ref();
-    let attention = bounded.attention.as_ref();
-    if attention.iter().all(|value| *value == 0) {
-        return Err(Error::new(
-            ErrorCode::ResultBudgetExceeded,
-            "embedding token sequence has an empty attention mask",
-        ));
-    }
     let _activation = governor
         .map(|governor| {
             embedding_activation_bytes(1, ids.len(), &loaded.device)
@@ -872,8 +863,12 @@ fn embed_loaded(
 
 /// Tokenise one text for the encoder, bounded to its input limit.
 #[cfg(feature = "accelerator")]
-fn tokenize_for(loaded: &LoadedEmbeddingModel, text: &str) -> Result<(Vec<u32>, Vec<u32>)> {
-    let encoding = loaded.tokenizer.encode(text, true).map_err(|error| {
+fn tokenize_for(
+    tokenizer: &tokenizers::Tokenizer,
+    maximum_input_tokens: usize,
+    text: &str,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let encoding = tokenizer.encode(text, true).map_err(|error| {
         Error::new(
             ErrorCode::EmbeddingUnavailable,
             format!("embedding tokenization failed: {error}"),
@@ -882,7 +877,7 @@ fn tokenize_for(loaded: &LoadedEmbeddingModel, text: &str) -> Result<(Vec<u32>, 
     let bounded = bound_embedding_input(
         encoding.get_ids(),
         encoding.get_attention_mask(),
-        loaded.maximum_input_tokens,
+        maximum_input_tokens,
     )?;
     if bounded.attention.iter().all(|value| *value == 0) {
         return Err(Error::new(
@@ -1509,21 +1504,15 @@ mod tests {
         let source = "Árvíztűrő tükörfúrógép: complete graph document context. ".repeat(2000);
         let windows = model.index_windows(&source)?;
         assert!(windows.len() > 1);
-        let loaded = model.inner.lock();
         for window in &windows {
             assert!(source.contains(window));
             assert!(
-                loaded
-                    .tokenizer
-                    .encode(window.as_str(), true)
-                    .unwrap()
-                    .len()
+                model.tokenizer.encode(window.as_str(), true).unwrap().len()
                     <= EMBEDDING_WINDOW_TOKENS
             );
         }
         assert!(source.starts_with(&windows[0]));
         assert!(source.ends_with(windows.last().unwrap()));
-        drop(loaded);
         assert_eq!(model.embed_passages(&windows[..2])?.len(), 2);
         eprintln!(
             "BEKKO_REAL_DEVICE_PASSED backend={:?} vectors={} dimension={} resident_bytes={}",

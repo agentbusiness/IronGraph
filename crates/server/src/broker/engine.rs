@@ -550,15 +550,180 @@ impl StreamTable {
         self.0.len()
     }
 }
+/// Derived delivery bookkeeping for one stream's references, kept beside them so queue counts,
+/// classic delivery, and settlement do not rescan the retained history.
+///
+/// It is never persisted. A stream restored from durable records starts unbuilt and
+/// `validate_state` recounts it; every in-memory transition (append, delivery, settlement,
+/// requeue, purge, retention trim, clear) adjusts it in step with the reference it changes. The
+/// cells are shared by clones exactly like the stream's other counters.
+#[derive(Clone, Debug, Default)]
+struct DeliveryIndex {
+    ready: Counter,
+    unacked: Counter,
+    settled: Counter,
+    /// Lower bound: no `Ready` reference has an offset below this.
+    ready_floor: Counter,
+    /// Lower bound: no `Ready` or `Unacked` reference has an offset below this.
+    unsettled_floor: Counter,
+    built: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Exact delivery counts and first positions recomputed from a stream's references.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DeliveryRecount {
+    ready: u64,
+    unacked: u64,
+    settled: u64,
+    first_ready: Option<u64>,
+    first_unsettled: Option<u64>,
+}
+
+impl DeliveryRecount {
+    fn observe(&mut self, reference: &StreamReference) {
+        match reference.delivery {
+            DeliveryState::Ready => {
+                self.ready = self.ready.saturating_add(1);
+                self.first_ready.get_or_insert(reference.offset);
+                self.first_unsettled.get_or_insert(reference.offset);
+            }
+            DeliveryState::Unacked { .. } => {
+                self.unacked = self.unacked.saturating_add(1);
+                self.first_unsettled.get_or_insert(reference.offset);
+            }
+            DeliveryState::Acknowledged | DeliveryState::DeadLettered => {
+                self.settled = self.settled.saturating_add(1);
+            }
+        }
+    }
+}
+
+impl DeliveryIndex {
+    fn counter(&self, delivery: DeliveryState) -> &Counter {
+        match delivery {
+            DeliveryState::Ready => &self.ready,
+            DeliveryState::Unacked { .. } => &self.unacked,
+            DeliveryState::Acknowledged | DeliveryState::DeadLettered => &self.settled,
+        }
+    }
+
+    fn add(&self, offset: u64, delivery: DeliveryState) {
+        let counter = self.counter(delivery);
+        counter.set(counter.get().saturating_add(1));
+        let lower = |floor: &Counter| {
+            if offset < floor.get() {
+                floor.set(offset);
+            }
+        };
+        match delivery {
+            DeliveryState::Ready => {
+                lower(&self.ready_floor);
+                lower(&self.unsettled_floor);
+            }
+            DeliveryState::Unacked { .. } => lower(&self.unsettled_floor),
+            DeliveryState::Acknowledged | DeliveryState::DeadLettered => {}
+        }
+    }
+
+    fn remove(&self, delivery: DeliveryState) {
+        let counter = self.counter(delivery);
+        counter.set(counter.get().saturating_sub(1));
+    }
+
+    fn is_built(&self) -> bool {
+        self.built.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn mark_built(&self) {
+        self.built.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Installs an exact recount. Values only move between equal states for a consistent index,
+    /// so a concurrent reader never observes a transient zero.
+    fn install(&self, recount: DeliveryRecount, next_offset: u64) {
+        self.ready.set(recount.ready);
+        self.unacked.set(recount.unacked);
+        self.settled.set(recount.settled);
+        self.ready_floor
+            .set(recount.first_ready.unwrap_or(next_offset));
+        self.unsettled_floor
+            .set(recount.first_unsettled.unwrap_or(next_offset));
+        self.mark_built();
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct StreamRecords {
     values: CanonicalMap<usize, StreamReference>,
     head: Position,
     tail: Position,
+    delivery: DeliveryIndex,
 }
 impl StreamRecords {
+    /// An empty stream whose derived delivery index is complete from the start.
+    fn new_built() -> Self {
+        let records = Self::default();
+        records.delivery.mark_built();
+        records
+    }
     fn len(&self) -> usize {
         self.tail.get().saturating_sub(self.head.get())
+    }
+    /// Live references that are neither delivered-unacknowledged nor settled.
+    fn ready_count(&self) -> u64 {
+        self.delivery.ready.get()
+    }
+    /// Live references awaiting settlement: ready plus delivered-unacknowledged.
+    fn unsettled_count(&self) -> u64 {
+        self.delivery
+            .ready
+            .get()
+            .saturating_add(self.delivery.unacked.get())
+    }
+    /// Every live reference, settled or not.
+    fn live_count(&self) -> u64 {
+        self.unsettled_count()
+            .saturating_add(self.delivery.settled.get())
+    }
+    /// First offset a classic delivery scan starting at `start` has to inspect.
+    fn ready_scan_start(&self, start: u64) -> u64 {
+        start.max(self.delivery.ready_floor.get())
+    }
+    /// First offset a settlement scan has to inspect.
+    fn unsettled_scan_start(&self, base_offset: u64) -> u64 {
+        base_offset.max(self.delivery.unsettled_floor.get())
+    }
+    /// Changes one reference's delivery state, keeping the derived index in step. Returns the
+    /// previous state.
+    fn set_delivery(&self, reference: &mut StreamReference, next: DeliveryState) -> DeliveryState {
+        let previous = reference.delivery;
+        self.delivery.remove(previous);
+        self.delivery.add(reference.offset, next);
+        reference.delivery = next;
+        previous
+    }
+    /// Moves both floors past references that can no longer be delivered or settled. The floors
+    /// stay lower bounds, so a scan that starts at them inspects every candidate reference.
+    fn advance_floors(&self, base_offset: u64) {
+        let advance = |floor: &Counter, candidate: fn(DeliveryState) -> bool| {
+            let mut offset = floor.get().max(base_offset);
+            while let Some(reference) = self.get_by_offset(base_offset, offset) {
+                if candidate(reference.delivery) {
+                    break;
+                }
+                offset = offset.saturating_add(1);
+            }
+            floor.set(offset);
+        };
+        advance(&self.delivery.ready_floor, |delivery| {
+            delivery == DeliveryState::Ready
+        });
+        advance(&self.delivery.unsettled_floor, |delivery| {
+            matches!(
+                delivery,
+                DeliveryState::Ready | DeliveryState::Unacked { .. }
+            )
+        });
     }
     fn iter(&self) -> StreamRecordsIter {
         StreamRecordsIter {
@@ -580,12 +745,14 @@ impl StreamRecords {
     }
     fn push_back(&self, reference: StreamReference) {
         let position = self.tail.get();
+        self.delivery.add(reference.offset, reference.delivery);
         self.values.insert(position, reference);
         self.tail.set(position + 1);
     }
     fn pop_front(&self) -> Option<Arc<StreamReference>> {
         let position = self.head.get();
         let value = self.values.remove(&position)?;
+        self.delivery.remove(value.delivery);
         self.head.set(position + 1);
         Some(value)
     }
@@ -607,6 +774,18 @@ impl StreamRecords {
     fn clear(&self) {
         self.values.clear();
         self.head.set(self.tail.get());
+        self.delivery.ready.set(0);
+        self.delivery.unacked.set(0);
+        self.delivery.settled.set(0);
+    }
+    /// Exact counts and first positions, recomputed from every live reference.
+    #[cfg(test)]
+    fn recount(&self) -> DeliveryRecount {
+        let mut recount = DeliveryRecount::default();
+        for reference in self.iter() {
+            recount.observe(&reference);
+        }
+        recount
     }
 }
 struct StreamRecordsIter {
@@ -662,6 +841,8 @@ impl<'de> Deserialize<'de> for StreamRecords {
                 self,
                 mut sequence: A,
             ) -> std::result::Result<Self::Value, A::Error> {
+                // Serialized state carries no derived owner counts, so the restored stream stays
+                // unbuilt until `validate_state` reconciles the whole broker.
                 let records = StreamRecords::default();
                 while let Some(reference) = sequence.next_element()? {
                     records.push_back(reference);
@@ -1213,8 +1394,83 @@ impl BrokerCoordinator for ConnectionBrokerCoordinator {
     }
 }
 
+/// `(queue, routing key)` pairs bound to one exchange.
+type ExchangeBindings = BTreeSet<(String, String)>;
+
+/// Derived lookup from `(project, exchange)` to that exchange's bindings, maintained beside the
+/// canonical binding map so routing and exact binding checks do not scan every project's
+/// bindings. It is never persisted; `validate_state` reconciles it after a durable restore.
+/// Each exchange's set is replaced as a whole, so a concurrent reader sees either the previous
+/// or the next set, never a partial one.
+#[derive(Clone, Default)]
+struct BindingIndex(Arc<papaya::HashMap<(ProjectId, String), Arc<ExchangeBindings>>>);
+impl fmt::Debug for BindingIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BindingIndex")
+            .field("exchanges", &self.0.len())
+            .finish()
+    }
+}
+impl BindingIndex {
+    fn get(&self, project: ProjectId, exchange: &str) -> Option<Arc<ExchangeBindings>> {
+        self.0.pin().get(&(project, exchange.to_owned())).cloned()
+    }
+    fn insert(&self, project: ProjectId, exchange: &str, queue: &str, routing_key: &str) {
+        let key = (project, exchange.to_owned());
+        let map = self.0.pin();
+        let mut next = map
+            .get(&key)
+            .map(|current| (**current).clone())
+            .unwrap_or_default();
+        if next.insert((queue.to_owned(), routing_key.to_owned())) {
+            map.insert(key, Arc::new(next));
+        }
+    }
+    fn remove(&self, project: ProjectId, exchange: &str, queue: &str, routing_key: &str) {
+        let key = (project, exchange.to_owned());
+        let map = self.0.pin();
+        let Some(current) = map.get(&key) else {
+            return;
+        };
+        let mut next = (**current).clone();
+        if !next.remove(&(queue.to_owned(), routing_key.to_owned())) {
+            return;
+        }
+        if next.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(key, Arc::new(next));
+        }
+    }
+    /// Replaces the index with `expected`, touching only keys whose sets differ. Returns whether
+    /// anything differed.
+    fn reconcile(&self, expected: BTreeMap<(ProjectId, String), ExchangeBindings>) -> bool {
+        let map = self.0.pin();
+        let mut differed = false;
+        let stale = map
+            .keys()
+            .filter(|key| !expected.contains_key(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for (key, bindings) in expected {
+            if map.get(&key).is_none_or(|current| **current != bindings) {
+                differed = true;
+                map.insert(key, Arc::new(bindings));
+            }
+        }
+        for key in stale {
+            differed = true;
+            map.remove(&key);
+        }
+        differed
+    }
+}
+
 #[derive(Clone, Debug, Default)]
-struct CanonicalBindings(CanonicalMap<(ProjectId, String, String, String), Binding>);
+struct CanonicalBindings(
+    CanonicalMap<(ProjectId, String, String, String), Binding>,
+    BindingIndex,
+);
 impl CanonicalBindings {
     fn iter(&self) -> impl Iterator<Item = ((ProjectId, String), Arc<Binding>)> {
         self.0
@@ -1222,18 +1478,144 @@ impl CanonicalBindings {
             .map(|((project, exchange, _, _), binding)| ((project, exchange), binding))
     }
     fn push(&self, (key, value): ((ProjectId, String), Binding)) {
+        self.1
+            .insert(key.0, &key.1, &value.queue, &value.routing_key);
         self.0.insert(
             (key.0, key.1, value.queue.clone(), value.routing_key.clone()),
             value,
         );
     }
     fn retain(&self, mut keep: impl FnMut(&((ProjectId, String), &Binding)) -> bool) {
-        self.0.retain(|(project, exchange, _, _), binding| {
-            keep(&((*project, exchange.clone()), binding))
-        });
+        for (key, binding) in self.0.iter() {
+            let (project, exchange, queue, routing_key) = &key;
+            if !keep(&((*project, exchange.clone()), &binding)) {
+                self.0.remove(&key);
+                self.1.remove(*project, exchange, queue, routing_key);
+            }
+        }
+    }
+    /// Exact canonical-key membership.
+    fn contains(&self, project: ProjectId, exchange: &str, queue: &str, routing_key: &str) -> bool {
+        self.0.contains_key(&(
+            project,
+            exchange.to_owned(),
+            queue.to_owned(),
+            routing_key.to_owned(),
+        ))
+    }
+    /// Removes one binding by its exact canonical key.
+    fn remove(&self, project: ProjectId, exchange: &str, queue: &str, routing_key: &str) {
+        self.0.remove(&(
+            project,
+            exchange.to_owned(),
+            queue.to_owned(),
+            routing_key.to_owned(),
+        ));
+        self.1.remove(project, exchange, queue, routing_key);
+    }
+    /// Bindings declared on one exchange.
+    fn for_exchange(&self, project: ProjectId, exchange: &str) -> Option<Arc<ExchangeBindings>> {
+        self.1.get(project, exchange)
+    }
+    /// Removes every binding declared on one exchange.
+    fn remove_exchange(&self, project: ProjectId, exchange: &str) {
+        if let Some(bindings) = self.for_exchange(project, exchange) {
+            for (queue, routing_key) in bindings.iter() {
+                self.remove(project, exchange, queue, routing_key);
+            }
+        }
+    }
+    /// Index content implied by the canonical map.
+    fn expected_index(&self) -> BTreeMap<(ProjectId, String), ExchangeBindings> {
+        let mut expected = BTreeMap::<(ProjectId, String), ExchangeBindings>::new();
+        for ((project, exchange, queue, routing_key), _) in self.0.iter() {
+            expected
+                .entry((project, exchange))
+                .or_default()
+                .insert((queue, routing_key));
+        }
+        expected
     }
     fn len(&self) -> usize {
         self.0.len()
+    }
+}
+
+/// Derived count of delivered-but-unsettled classic references per `(project, owner)`, so
+/// settlement and lease maintenance do not walk every classic queue of a project. Never
+/// persisted; `validate_state` reconciles it after a durable restore.
+#[derive(Clone, Default)]
+struct UnackedOwners(Arc<papaya::HashMap<(ProjectId, Uuid), u64>>);
+impl fmt::Debug for UnackedOwners {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnackedOwners")
+            .field("owners", &self.0.len())
+            .finish()
+    }
+}
+impl UnackedOwners {
+    fn count(&self, project: ProjectId, owner: Uuid) -> u64 {
+        self.0.pin().get(&(project, owner)).copied().unwrap_or(0)
+    }
+    fn increment(&self, project: ProjectId, owner: Uuid) {
+        let map = self.0.pin();
+        let next = map
+            .get(&(project, owner))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        map.insert((project, owner), next);
+    }
+    fn decrement(&self, project: ProjectId, owner: Uuid) {
+        let map = self.0.pin();
+        match map.get(&(project, owner)).copied() {
+            Some(count) if count > 1 => {
+                map.insert((project, owner), count - 1);
+            }
+            Some(_) => {
+                map.remove(&(project, owner));
+            }
+            None => {}
+        }
+    }
+    /// Keeps the count in step with one reference's delivery transition.
+    fn transition(&self, project: ProjectId, previous: DeliveryState, next: DeliveryState) {
+        if previous == next {
+            return;
+        }
+        if let DeliveryState::Unacked { owner, .. } = previous {
+            self.decrement(project, owner);
+        }
+        if let DeliveryState::Unacked { owner, .. } = next {
+            self.increment(project, owner);
+        }
+    }
+    fn remove_project(&self, project: ProjectId) {
+        self.0
+            .pin()
+            .retain(|(candidate, _), _| *candidate != project);
+    }
+    /// Replaces the counts with `expected`, touching only entries that differ. Returns whether
+    /// anything differed.
+    fn reconcile(&self, expected: &BTreeMap<(ProjectId, Uuid), u64>) -> bool {
+        let map = self.0.pin();
+        let mut differed = false;
+        let stale = map
+            .keys()
+            .filter(|key| !expected.contains_key(*key))
+            .copied()
+            .collect::<Vec<_>>();
+        for (key, count) in expected {
+            if map.get(key) != Some(count) {
+                differed = true;
+                map.insert(*key, *count);
+            }
+        }
+        for key in stale {
+            differed = true;
+            map.remove(&key);
+        }
+        differed
     }
 }
 impl Serialize for CanonicalBindings {
@@ -1278,6 +1660,9 @@ pub struct BrokerStateMachine {
     /// no connection can observe another connection's consumers.
     #[serde(default)]
     queue_consumers: CanonicalMap<(ProjectId, String), CanonicalSet<(Uuid, u64)>>,
+    /// Derived from the classic stream references; never serialized.
+    #[serde(skip)]
+    unacked_owners: UnackedOwners,
 }
 
 impl BrokerStateMachine {
@@ -1358,6 +1743,7 @@ impl BrokerStateMachine {
             .retain(|(candidate, _), _| *candidate != project);
         self.queue_consumers
             .retain(|(candidate, _), _| *candidate != project);
+        self.unacked_owners.remove_project(project);
         let removed_payloads = removed_streams
             .iter()
             .filter_map(|stream| self.streams.get(stream))
@@ -1439,6 +1825,15 @@ impl BrokerStateMachine {
         let mut live_payloads = BTreeSet::new();
         let mut live_segment_records = BTreeMap::<u64, u32>::new();
         let mut live_delivery_leases = BTreeSet::new();
+        let classic_streams = self
+            .queues
+            .values()
+            .filter(|queue| queue.kind == QueueKind::Classic)
+            .map(|queue| queue.stream)
+            .collect::<BTreeSet<_>>();
+        let mut expected_unacked_owners = BTreeMap::<(ProjectId, Uuid), u64>::new();
+        let mut derived_state_was_built = true;
+        let mut recounts = Vec::with_capacity(self.streams.len());
         for (stream_id, stream) in self.streams.iter() {
             if stream.base_offset.get() > stream.next_offset.get() {
                 return Err(Error::new(
@@ -1454,6 +1849,7 @@ impl BrokerStateMachine {
                     "broker stream has no project owner",
                 )
             })?;
+            let mut recount = DeliveryRecount::default();
             for reference in &stream.records {
                 if reference.offset != expected {
                     return Err(Error::new(
@@ -1461,6 +1857,7 @@ impl BrokerStateMachine {
                         "broker stream offsets are not consecutive",
                     ));
                 }
+                recount.observe(&reference);
                 expected = expected.checked_add(1).ok_or_else(|| {
                     Error::new(
                         crate::ErrorCode::CorruptStorage,
@@ -1520,6 +1917,12 @@ impl BrokerStateMachine {
                         ));
                     }
                     live_delivery_leases.insert((*project, owner));
+                    if classic_streams.contains(&stream_id) {
+                        let count = expected_unacked_owners
+                            .entry((*project, owner))
+                            .or_default();
+                        *count = count.saturating_add(1);
+                    }
                 }
             }
             if expected != stream.next_offset.get() || retained_bytes != stream.retained_bytes.get()
@@ -1529,6 +1932,31 @@ impl BrokerStateMachine {
                     "broker stream cursor or retained byte accounting is invalid",
                 ));
             }
+            derived_state_was_built &= stream.records.delivery.is_built();
+            recounts.push((stream, recount));
+        }
+        // Derived delivery counts, floors, owner counts and the binding index are rebuilt from the
+        // canonical rows just verified. A durable restore leaves them unbuilt; for state that
+        // was maintained incrementally they must already agree, which debug builds assert.
+        for (stream, recount) in recounts {
+            let index = &stream.records.delivery;
+            if index.is_built() {
+                debug_assert_eq!(
+                    (index.ready.get(), index.unacked.get(), index.settled.get()),
+                    (recount.ready, recount.unacked, recount.settled),
+                    "incremental stream delivery counts drifted from the references"
+                );
+                debug_assert!(
+                    recount
+                        .first_ready
+                        .is_none_or(|first| index.ready_floor.get() <= first)
+                        && recount
+                            .first_unsettled
+                            .is_none_or(|first| index.unsettled_floor.get() <= first),
+                    "stream delivery floor skipped a deliverable or unsettled reference"
+                );
+            }
+            index.install(recount, stream.next_offset.get());
         }
         if live_payloads.len() != self.payloads.len()
             || self.payloads.keys().any(|id| !live_payloads.contains(&id))
@@ -1606,6 +2034,12 @@ impl BrokerStateMachine {
                 }
             }
         }
+        let owners_differed = self.unacked_owners.reconcile(&expected_unacked_owners);
+        let bindings_differed = self.bindings.1.reconcile(self.bindings.expected_index());
+        debug_assert!(
+            !derived_state_was_built || !(owners_differed || bindings_differed),
+            "incremental owner counts or binding index drifted from canonical rows"
+        );
         Ok(())
     }
 
@@ -2054,13 +2488,16 @@ impl BrokerStateMachine {
                     .streams
                     .get(&queue.stream)
                     .ok_or_else(|| Error::internal("queue stream is missing"))?;
-                let start = self.resolve_offset(&stream, *offset)?;
+                let mut start = self.resolve_offset(&stream, *offset)?;
+                if queue.kind == QueueKind::Classic {
+                    // Every reference below the ready floor is skipped by the classic filter.
+                    start = stream.records.ready_scan_start(start);
+                }
                 let mut response_bytes = 0_usize;
                 let mut records = 0_u32;
                 for reference in stream
                     .records
-                    .iter()
-                    .filter(|record| record.offset >= start)
+                    .iter_from_offset(stream.base_offset.get(), start)
                 {
                     if records >= *maximum {
                         break;
@@ -2157,20 +2594,31 @@ impl BrokerStateMachine {
             .exchanges
             .get(&(project, exchange.to_owned()))
             .ok_or_else(|| Error::invalid_data("exchange does not exist"))?;
-        Ok(self
-            .bindings
+        Ok(self.exchange_route_targets(project, exchange, declaration.kind, routing_key))
+    }
+
+    /// Streams of the queues bound to one declared exchange whose binding key matches
+    /// `routing_key`. Only that exchange's bindings are inspected; the result is a set, so it
+    /// does not depend on binding iteration order.
+    fn exchange_route_targets(
+        &self,
+        project: ProjectId,
+        exchange: &str,
+        kind: AmqpExchangeKind,
+        routing_key: &str,
+    ) -> BTreeSet<StreamId> {
+        let Some(bindings) = self.bindings.for_exchange(project, exchange) else {
+            return BTreeSet::new();
+        };
+        bindings
             .iter()
-            .filter(|((id, bound_exchange), binding)| {
-                *id == project
-                    && bound_exchange == exchange
-                    && route_matches(declaration.kind, &binding.routing_key, routing_key)
-            })
-            .filter_map(|(_, binding)| {
+            .filter(|(_, binding_key)| route_matches(kind, binding_key, routing_key))
+            .filter_map(|(queue, _)| {
                 self.queues
-                    .get(&(project, binding.queue.clone()))
+                    .get(&(project, queue.clone()))
                     .map(|queue| queue.stream)
             })
-            .collect())
+            .collect()
     }
 
     fn validate_settlement(
@@ -2195,7 +2643,7 @@ impl BrokerStateMachine {
             .streams
             .get(&queue.stream)
             .ok_or_else(|| Error::internal("queue stream is missing"))?;
-        if !stream.records.iter().any(|reference| {
+        let matches = |reference: &StreamReference| {
             matches!(
                 reference.delivery,
                 DeliveryState::Unacked {
@@ -2206,7 +2654,26 @@ impl BrokerStateMachine {
                     if candidate == owner && candidate_consumer == consumer
                         && if multiple { tag <= delivery_tag } else { tag == delivery_tag }
             )
-        }) {
+        };
+        let base_offset = stream.base_offset.get();
+        // A delivery tag names the reference one below it, so a single settlement is usually
+        // one lookup. Otherwise only references from the unsettled floor can still be unacked.
+        let direct = !multiple
+            && delivery_tag.checked_sub(1).is_some_and(|offset| {
+                stream
+                    .records
+                    .get_by_offset(base_offset, offset)
+                    .is_some_and(|reference| matches(&reference))
+            });
+        if !direct
+            && !stream
+                .records
+                .iter_from_offset(
+                    base_offset,
+                    stream.records.unsettled_scan_start(base_offset),
+                )
+                .any(|reference| matches(&reference))
+        {
             return Err(Error::new(
                 crate::ErrorCode::ProtocolViolation,
                 "delivery tag is unknown",
@@ -2240,9 +2707,13 @@ impl BrokerStateMachine {
             .streams
             .get(&queue_record.stream)
             .ok_or_else(|| Error::internal("queue stream is missing"))?;
+        let source_base = source.base_offset.get();
         let appends = source
             .records
-            .iter()
+            .iter_from_offset(
+                source_base,
+                source.records.unsettled_scan_start(source_base),
+            )
             .filter(|reference| {
                 matches!(
                     reference.delivery,
@@ -2558,17 +3029,16 @@ impl BrokerStateMachine {
                 {
                     return Err(Error::invalid_data("binding endpoint does not exist"));
                 }
-                let key = (project, exchange.clone());
-                let binding = Binding {
-                    exchange,
-                    queue,
-                    routing_key,
-                };
-                if !self.bindings.iter().any(|item| {
-                    item.0 == key
-                        && item.1.queue == binding.queue
-                        && item.1.routing_key == binding.routing_key
-                }) {
+                if !self
+                    .bindings
+                    .contains(project, &exchange, &queue, &routing_key)
+                {
+                    let key = (project, exchange.clone());
+                    let binding = Binding {
+                        exchange,
+                        queue,
+                        routing_key,
+                    };
                     self.bindings.push((key, binding));
                 }
                 Ok(BrokerReply::Declared)
@@ -2583,12 +3053,8 @@ impl BrokerStateMachine {
                 if !self.binding_exists(project, &exchange, &queue, &routing_key) {
                     return Err(Error::invalid_data("binding does not exist"));
                 }
-                self.bindings.retain(|(key, binding)| {
-                    !(key.0 == project
-                        && binding.exchange == exchange
-                        && binding.queue == queue
-                        && binding.routing_key == routing_key)
-                });
+                self.bindings
+                    .remove(project, &exchange, &queue, &routing_key);
                 Ok(BrokerReply::Unbound)
             }
             BrokerCommand::PurgeQueue { project, name } => {
@@ -2626,8 +3092,7 @@ impl BrokerStateMachine {
                     return Err(Error::invalid_data("exchange still has bindings"));
                 }
                 self.exchanges.remove(&(project, name.clone()));
-                self.bindings
-                    .retain(|(key, binding)| !(key.0 == project && binding.exchange == name));
+                self.bindings.remove_exchange(project, &name);
                 Ok(BrokerReply::Deleted)
             }
             BrokerCommand::PublishKafkaBatch {
@@ -3137,7 +3602,12 @@ impl BrokerStateMachine {
             .streams
             .get(&queue_record.stream)
             .ok_or_else(|| Error::internal("queue stream is missing"))?;
-        let start = self.resolve_offset(&stream, offset)?;
+        let mut start = self.resolve_offset(&stream, offset)?;
+        if queue_record.kind == QueueKind::Classic {
+            // Every reference below the ready floor is skipped by the classic filter below, so
+            // starting there yields the same deliveries in the same order.
+            start = stream.records.ready_scan_start(start);
+        }
         let mut pending = Vec::new();
         let mut selected = BTreeMap::new();
         let mut visible_bytes = 0_usize;
@@ -3238,7 +3708,7 @@ impl BrokerStateMachine {
                     .records
                     .get_mut_by_offset(base_offset, *offset)
                     .ok_or_else(|| Error::internal("selected delivery offset disappeared"))?;
-                reference.delivery = if automatic_ack {
+                let next = if automatic_ack {
                     DeliveryState::Acknowledged
                 } else {
                     DeliveryState::Unacked {
@@ -3247,6 +3717,11 @@ impl BrokerStateMachine {
                         tag: *tag,
                     }
                 };
+                let previous = stream.records.set_delivery(&mut reference, next);
+                self.unacked_owners.transition(project, previous, next);
+            }
+            if !selected.is_empty() {
+                stream.records.advance_floors(base_offset);
             }
             if let Some(lease_deadline) = lease_deadline.filter(|_| !selected.is_empty()) {
                 self.delivery_leases
@@ -3339,11 +3814,8 @@ impl BrokerStateMachine {
                 durable: exchange.durable,
                 binding_count: self
                     .bindings
-                    .iter()
-                    .filter(|((candidate, _), binding)| {
-                        *candidate == project && binding.exchange == *name
-                    })
-                    .count() as u64,
+                    .for_exchange(project, &name)
+                    .map_or(0, |bindings| bindings.len() as u64),
             })
             .collect::<Vec<_>>();
         metrics.sort_by(|left, right| left.name.cmp(&right.name));
@@ -3750,23 +4222,12 @@ impl BrokerStateMachine {
         let stream = self.streams.get(&queue.stream)?;
         Some(QueueInfo {
             kind: queue.kind,
-            message_count: stream
-                .records
-                .iter()
-                .filter(|record| {
-                    !matches!(
-                        record.delivery,
-                        DeliveryState::Acknowledged | DeliveryState::DeadLettered
-                    )
-                })
-                .count() as u64,
-            available_count: stream
-                .records
-                .iter()
-                .filter(|record| {
-                    queue.kind == QueueKind::Stream || record.delivery == DeliveryState::Ready
-                })
-                .count() as u64,
+            message_count: stream.records.unsettled_count(),
+            available_count: if queue.kind == QueueKind::Stream {
+                stream.records.live_count()
+            } else {
+                stream.records.ready_count()
+            },
         })
     }
 
@@ -4021,19 +4482,7 @@ impl BrokerStateMachine {
                 .exchanges
                 .get(&(project, exchange.clone()))
                 .ok_or_else(|| Error::invalid_data("exchange does not exist"))?;
-            self.bindings
-                .iter()
-                .filter(|((binding_project, binding_exchange), binding)| {
-                    *binding_project == project
-                        && *binding_exchange == *exchange
-                        && route_matches(declaration.kind, &binding.routing_key, &routing_key)
-                })
-                .filter_map(|(_, binding)| {
-                    self.queues
-                        .get(&(project, binding.queue.clone()))
-                        .map(|queue| queue.stream)
-                })
-                .collect::<BTreeSet<_>>()
+            self.exchange_route_targets(project, &exchange, declaration.kind, &routing_key)
         };
         if targets.is_empty() {
             let _ = mandatory;
@@ -4454,7 +4903,13 @@ impl BrokerStateMachine {
                 .ok_or_else(|| Error::internal("stream ID exhausted"))?,
         );
         let id = StreamId(self.next_stream_id.get());
-        self.streams.insert(id, Arc::new(StreamState::default()));
+        self.streams.insert(
+            id,
+            Arc::new(StreamState {
+                records: StreamRecords::new_built(),
+                ..StreamState::default()
+            }),
+        );
         Ok(id)
     }
 
@@ -4739,9 +5194,14 @@ impl BrokerStateMachine {
                 .ok_or_else(|| Error::internal("queue stream is missing"))?;
             let stream = &mut *stream;
             let offsets = if multiple {
+                let base_offset = stream.base_offset.get();
+                // Only references from the unsettled floor can still be unacked.
                 stream
                     .records
-                    .iter()
+                    .iter_from_offset(
+                        base_offset,
+                        stream.records.unsettled_scan_start(base_offset),
+                    )
                     .take_while(|reference| reference.offset.saturating_add(1) <= delivery_tag)
                     .filter_map(|reference| {
                         matches!(
@@ -4784,7 +5244,7 @@ impl BrokerStateMachine {
                     .records
                     .get_mut_by_offset(base_offset, *offset)
                     .ok_or_else(|| Error::internal("settled delivery offset disappeared"))?;
-                reference.delivery = if ack {
+                let next = if ack {
                     DeliveryState::Acknowledged
                 } else if requeue {
                     reference.redelivered = true;
@@ -4793,6 +5253,11 @@ impl BrokerStateMachine {
                     dead_letters.push((reference.message, reference.death_count.saturating_add(1)));
                     DeliveryState::DeadLettered
                 };
+                let previous = stream.records.set_delivery(&mut reference, next);
+                self.unacked_owners.transition(project, previous, next);
+            }
+            if !offsets.is_empty() {
+                stream.records.advance_floors(base_offset);
             }
             !offsets.is_empty()
         };
@@ -4821,19 +5286,7 @@ impl BrokerStateMachine {
                     .exchanges
                     .get(&(project, exchange.clone()))
                     .ok_or_else(|| Error::internal("configured dead-letter exchange is missing"))?;
-                self.bindings
-                    .iter()
-                    .filter(|((binding_project, binding_exchange), binding)| {
-                        *binding_project == project
-                            && *binding_exchange == *exchange
-                            && route_matches(declaration.kind, &binding.routing_key, &routing)
-                    })
-                    .filter_map(|(_, binding)| {
-                        self.queues
-                            .get(&(project, binding.queue.clone()))
-                            .map(|queue| queue.stream)
-                    })
-                    .collect::<BTreeSet<_>>()
+                self.exchange_route_targets(project, exchange, declaration.kind, &routing)
             };
             for (message, death_count) in dead_letters {
                 for target in &targets {
@@ -4871,21 +5324,35 @@ impl BrokerStateMachine {
     }
 
     fn release_delivery_lease(&self, project: ProjectId, owner: Uuid) {
-        let streams = self
-            .queues
-            .iter()
-            .filter_map(|((candidate, _), queue)| {
-                (candidate == project && queue.kind == QueueKind::Classic).then_some(queue.stream)
-            })
-            .collect::<Vec<_>>();
+        // The owner count says how many references this walk can requeue; an owner with none
+        // leaves every stream untouched, exactly as a full walk would.
+        let mut remaining = self.unacked_owners.count(project, owner);
+        let streams = if remaining == 0 {
+            Vec::new()
+        } else {
+            self.queues
+                .iter()
+                .filter_map(|((candidate, _), queue)| {
+                    (candidate == project && queue.kind == QueueKind::Classic)
+                        .then_some(queue.stream)
+                })
+                .collect::<Vec<_>>()
+        };
         for stream in streams {
+            if remaining == 0 {
+                break;
+            }
             let Some(mut stream) = self.streams.get_mut(&stream) else {
                 continue;
             };
             let stream = &mut *stream;
+            let base_offset = stream.base_offset.get();
             let offsets = stream
                 .records
-                .iter()
+                .iter_from_offset(
+                    base_offset,
+                    stream.records.unsettled_scan_start(base_offset),
+                )
                 .filter_map(|reference| {
                     matches!(
                         reference.delivery,
@@ -4897,11 +5364,15 @@ impl BrokerStateMachine {
                     .then_some(reference.offset)
                 })
                 .collect::<Vec<_>>();
-            let base_offset = stream.base_offset.get();
             for offset in offsets {
                 if let Some(mut reference) = stream.records.get_mut_by_offset(base_offset, offset) {
-                    reference.delivery = DeliveryState::Ready;
+                    let previous = stream
+                        .records
+                        .set_delivery(&mut reference, DeliveryState::Ready);
+                    self.unacked_owners
+                        .transition(project, previous, DeliveryState::Ready);
                     reference.redelivered = true;
+                    remaining = remaining.saturating_sub(1);
                 }
             }
         }
@@ -4928,22 +5399,7 @@ impl BrokerStateMachine {
     }
 
     fn owner_has_unacked(&self, project: ProjectId, owner: Uuid) -> bool {
-        self.queues
-            .iter()
-            .filter(|((candidate, _), queue)| {
-                *candidate == project && queue.kind == QueueKind::Classic
-            })
-            .filter_map(|(_, queue)| self.streams.get(&queue.stream))
-            .flat_map(|stream| stream.records.iter())
-            .any(|reference| {
-                matches!(
-                    reference.delivery,
-                    DeliveryState::Unacked {
-                        owner: candidate,
-                        ..
-                    } if candidate == owner
-                )
-            })
+        self.unacked_owners.count(project, owner) != 0
     }
 
     fn retain(
@@ -5187,6 +5643,13 @@ impl BrokerStateMachine {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
+        if let Some(state) = self.streams.get(&queue.stream) {
+            for record in &state.records {
+                if let DeliveryState::Unacked { owner, .. } = record.delivery {
+                    self.unacked_owners.decrement(project, owner);
+                }
+            }
+        }
         self.streams.remove(&queue.stream);
         for owner in unsettled_owners {
             self.remove_delivery_lease_if_idle(project, owner);
@@ -5201,18 +5664,14 @@ impl BrokerStateMachine {
         queue: &str,
         routing_key: &str,
     ) -> bool {
-        self.bindings.iter().any(|(key, binding)| {
-            key.0 == project
-                && binding.exchange == exchange
-                && binding.queue == queue
-                && binding.routing_key == routing_key
-        })
+        self.bindings
+            .contains(project, exchange, queue, routing_key)
     }
 
     fn exchange_has_bindings(&self, project: ProjectId, exchange: &str) -> bool {
         self.bindings
-            .iter()
-            .any(|(key, binding)| key.0 == project && binding.exchange == exchange)
+            .for_exchange(project, exchange)
+            .is_some_and(|bindings| !bindings.is_empty())
     }
 
     /// Ready and unsettled counts for a queue, after enforcing the `queue.delete` preconditions.
@@ -5229,11 +5688,7 @@ impl BrokerStateMachine {
             .get(&(project, name.to_owned()))
             .ok_or_else(|| Error::invalid_data("queue does not exist"))?;
         let ready = self.streams.get(&queue.stream).map_or(0, |state| {
-            state
-                .records
-                .iter()
-                .filter(|record| matches!(record.delivery, DeliveryState::Ready))
-                .fold(0u32, |count, _| count.saturating_add(1))
+            u32::try_from(state.records.ready_count()).unwrap_or(u32::MAX)
         });
         if if_unused
             && self
@@ -5259,16 +5714,28 @@ impl BrokerStateMachine {
             return Ok(0);
         };
         let state = &mut *state;
+        let base_offset = state.base_offset.get();
         let mut discarded = 0u32;
-        for index in 0..state.records.len() {
+        // No ready reference sits below the ready floor, and only ready references change.
+        let first = usize::try_from(
+            state
+                .records
+                .ready_scan_start(base_offset)
+                .saturating_sub(base_offset),
+        )
+        .unwrap_or(usize::MAX);
+        for index in first..state.records.len() {
             let Some(mut record) = state.records.get_mut_relative(index) else {
                 break;
             };
             if matches!(record.delivery, DeliveryState::Ready) {
-                record.delivery = DeliveryState::Acknowledged;
+                state
+                    .records
+                    .set_delivery(&mut record, DeliveryState::Acknowledged);
                 discarded = discarded.saturating_add(1);
             }
         }
+        state.records.advance_floors(base_offset);
         Ok(discarded)
     }
 
@@ -8176,6 +8643,758 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].offset, 1);
         assert_eq!(retained[0].payload.payload.as_ref(), b"bbb");
+        broker.validate_state()
+    }
+}
+
+#[cfg(test)]
+mod derived_index_tests {
+    use super::*;
+
+    /// Applies commands while recording their incremental persistence rows, so a test can
+    /// restore exactly as the database does.
+    struct Harness {
+        broker: BrokerStateMachine,
+        segments: SegmentStore,
+        records: std::cell::RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Harness {
+        fn new() -> Result<Self> {
+            let directory = tempfile::tempdir()?;
+            let segments = SegmentStore::open(directory.path(), 4 * 1024 * 1024)?;
+            Ok(Self {
+                broker: BrokerStateMachine::default(),
+                segments,
+                records: std::cell::RefCell::new(BTreeMap::new()),
+                _directory: directory,
+            })
+        }
+
+        fn apply(&self, command: BrokerCommand) -> Result<BrokerReply> {
+            let scope = self.broker.begin_persistence()?;
+            let reply = self.broker.apply(command, &self.segments)?;
+            let mut records = self.records.borrow_mut();
+            for operation in self.broker.persistence_changes(&scope)? {
+                match operation {
+                    crate::storage::RecordOp::Put { key, value } => {
+                        records.insert(key, value);
+                    }
+                    crate::storage::RecordOp::Delete { key } => {
+                        records.remove(&key);
+                    }
+                    crate::storage::RecordOp::DeletePrefix { prefix } => {
+                        records.retain(|key, _| !key.starts_with(&prefix));
+                    }
+                }
+            }
+            Ok(reply)
+        }
+
+        fn restore(&self) -> Result<BrokerStateMachine> {
+            let restored = BrokerStateMachine::default();
+            for (key, value) in self.records.borrow().iter() {
+                restored.restore_persistence_record(key, value)?;
+            }
+            restored.finish_persistence_restore()?;
+            Ok(restored)
+        }
+    }
+
+    fn keep_forever() -> RetentionPolicy {
+        RetentionPolicy {
+            max_age_ms: None,
+            max_bytes: None,
+        }
+    }
+
+    /// Deterministic xorshift so the mixed-operation run is reproducible.
+    struct Sequence(u64);
+    impl Sequence {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    fn create_queue(
+        harness: &Harness,
+        project: ProjectId,
+        name: &str,
+        kind: QueueKind,
+        dead_letter: Option<(&str, &str)>,
+        retention: RetentionPolicy,
+    ) -> Result<()> {
+        harness.apply(BrokerCommand::CreateQueue {
+            project,
+            name: name.to_owned(),
+            kind,
+            durable: true,
+            passive: false,
+            dead_letter_exchange: dead_letter.map(|(exchange, _)| exchange.to_owned()),
+            dead_letter_routing_key: dead_letter.map(|(_, key)| key.to_owned()),
+            retention,
+            exclusive_owner: None,
+            auto_delete: false,
+        })?;
+        Ok(())
+    }
+
+    fn create_exchange(
+        harness: &Harness,
+        project: ProjectId,
+        name: &str,
+        kind: AmqpExchangeKind,
+    ) -> Result<()> {
+        harness.apply(BrokerCommand::CreateExchange {
+            project,
+            name: name.to_owned(),
+            kind,
+            durable: true,
+            passive: false,
+        })?;
+        Ok(())
+    }
+
+    fn bind(
+        harness: &Harness,
+        project: ProjectId,
+        exchange: &str,
+        queue: &str,
+        routing_key: &str,
+    ) -> Result<()> {
+        harness.apply(BrokerCommand::BindQueue {
+            project,
+            exchange: exchange.to_owned(),
+            queue: queue.to_owned(),
+            routing_key: routing_key.to_owned(),
+        })?;
+        Ok(())
+    }
+
+    fn publish(
+        harness: &Harness,
+        project: ProjectId,
+        exchange: &str,
+        routing_key: &str,
+        resolved_time_ms: i64,
+    ) -> Result<()> {
+        harness.apply(BrokerCommand::PublishAmqp {
+            project,
+            exchange: exchange.to_owned(),
+            routing_key: routing_key.to_owned(),
+            mandatory: false,
+            resolved_time_ms,
+            properties: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            payload: resolved_time_ms.to_be_bytes().to_vec(),
+        })?;
+        Ok(())
+    }
+
+    fn stream_of(broker: &BrokerStateMachine, project: ProjectId, queue: &str) -> Arc<StreamState> {
+        let queue = broker
+            .queues
+            .get(&(project, queue.to_owned()))
+            .expect("queue exists");
+        broker
+            .streams
+            .get(&queue.stream)
+            .expect("queue stream exists")
+    }
+
+    /// The pre-index `queue_info` definition: a full scan of the retained references.
+    fn scanned_queue_info(
+        broker: &BrokerStateMachine,
+        project: ProjectId,
+        name: &str,
+    ) -> Option<(u64, u64)> {
+        let queue = broker.queues.get(&(project, name.to_owned()))?;
+        let stream = broker.streams.get(&queue.stream)?;
+        let message_count = stream
+            .records
+            .iter()
+            .filter(|record| {
+                !matches!(
+                    record.delivery,
+                    DeliveryState::Acknowledged | DeliveryState::DeadLettered
+                )
+            })
+            .count() as u64;
+        let available_count = stream
+            .records
+            .iter()
+            .filter(|record| {
+                queue.kind == QueueKind::Stream || record.delivery == DeliveryState::Ready
+            })
+            .count() as u64;
+        Some((message_count, available_count))
+    }
+
+    /// The pre-floor classic selection: every ready reference from the head, in offset order.
+    fn scanned_classic_offsets(
+        broker: &BrokerStateMachine,
+        project: ProjectId,
+        name: &str,
+        maximum: usize,
+    ) -> Vec<u64> {
+        stream_of(broker, project, name)
+            .records
+            .iter()
+            .filter(|record| record.delivery == DeliveryState::Ready)
+            .take(maximum)
+            .map(|record| record.offset)
+            .collect()
+    }
+
+    /// The pre-index routing definition: a filter over every project's bindings.
+    fn scanned_targets(
+        broker: &BrokerStateMachine,
+        project: ProjectId,
+        exchange: &str,
+        routing_key: &str,
+    ) -> Option<BTreeSet<StreamId>> {
+        let declaration = broker.exchanges.get(&(project, exchange.to_owned()))?;
+        Some(
+            broker
+                .bindings
+                .iter()
+                .filter(|((id, bound_exchange), binding)| {
+                    *id == project
+                        && bound_exchange == exchange
+                        && route_matches(declaration.kind, &binding.routing_key, routing_key)
+                })
+                .filter_map(|(_, binding)| {
+                    broker
+                        .queues
+                        .get(&(project, binding.queue.clone()))
+                        .map(|queue| queue.stream)
+                })
+                .collect(),
+        )
+    }
+
+    fn unacked_references(
+        broker: &BrokerStateMachine,
+        project: ProjectId,
+        queue: &str,
+    ) -> Vec<(Uuid, u64, u64)> {
+        stream_of(broker, project, queue)
+            .records
+            .iter()
+            .filter_map(|record| match record.delivery {
+                DeliveryState::Unacked {
+                    owner,
+                    consumer,
+                    tag,
+                } => Some((owner, consumer, tag)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Compares every derived structure with a full recount of the canonical rows.
+    fn assert_derived_state_matches_recount(broker: &BrokerStateMachine) {
+        let mut expected_owners = BTreeMap::<(ProjectId, Uuid), u64>::new();
+        for ((project, name), queue) in broker.queues.iter() {
+            let stream = broker.streams.get(&queue.stream).expect("queue stream");
+            let index = &stream.records.delivery;
+            let recount = stream.records.recount();
+            assert_eq!(
+                (index.ready.get(), index.unacked.get(), index.settled.get()),
+                (recount.ready, recount.unacked, recount.settled),
+                "delivery counts of {name}"
+            );
+            if let Some(first) = recount.first_ready {
+                assert!(index.ready_floor.get() <= first, "ready floor of {name}");
+            }
+            if let Some(first) = recount.first_unsettled {
+                assert!(
+                    index.unsettled_floor.get() <= first,
+                    "unsettled floor of {name}"
+                );
+            }
+            let info = broker.queue_info(project, &name).expect("queue info");
+            assert_eq!(
+                Some((info.message_count, info.available_count)),
+                scanned_queue_info(broker, project, &name),
+                "queue_info of {name}"
+            );
+            if queue.kind == QueueKind::Classic {
+                for record in &stream.records {
+                    if let DeliveryState::Unacked { owner, .. } = record.delivery {
+                        *expected_owners.entry((project, owner)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let owners = broker
+            .unacked_owners
+            .0
+            .pin()
+            .iter()
+            .map(|(key, count)| (*key, *count))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(owners, expected_owners, "per-owner unacked counts");
+        let index = broker
+            .bindings
+            .1
+            .0
+            .pin()
+            .iter()
+            .map(|(key, bindings)| (key.clone(), (**bindings).clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(index, broker.bindings.expected_index(), "binding index");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn delivery_counters_floors_and_owner_counts_match_full_recount_after_mixed_operations()
+    -> Result<()> {
+        let project = ProjectId::random();
+        let other = ProjectId::random();
+        let harness = Harness::new()?;
+        let broker = &harness.broker;
+        for scope in [project, other] {
+            create_exchange(&harness, scope, "dlx", AmqpExchangeKind::Direct)?;
+            create_exchange(&harness, scope, "fan", AmqpExchangeKind::Fanout)?;
+            create_exchange(&harness, scope, "topic", AmqpExchangeKind::Topic)?;
+            create_queue(
+                &harness,
+                scope,
+                "work",
+                QueueKind::Classic,
+                Some(("dlx", "dead")),
+                RetentionPolicy {
+                    max_age_ms: Some(400),
+                    max_bytes: None,
+                },
+            )?;
+            for (name, kind) in [
+                ("dead", QueueKind::Classic),
+                ("spare", QueueKind::Classic),
+                ("audit", QueueKind::Stream),
+            ] {
+                create_queue(&harness, scope, name, kind, None, keep_forever())?;
+            }
+            bind(&harness, scope, "dlx", "dead", "dead")?;
+            bind(&harness, scope, "fan", "work", "")?;
+            bind(&harness, scope, "fan", "audit", "")?;
+            bind(&harness, scope, "topic", "spare", "a.*")?;
+        }
+        let owners = [Uuid::new_v4(), Uuid::new_v4()];
+        let classic = ["work", "dead", "spare"];
+        let mut sequence = Sequence(0x9E37_79B9_7F4A_7C15);
+        let mut time = 1_i64;
+        for _ in 0..1_500 {
+            time += 1;
+            let scope = if sequence.below(5) == 0 {
+                other
+            } else {
+                project
+            };
+            match sequence.below(14) {
+                0 | 1 => publish(&harness, scope, "", "work", time)?,
+                2 => publish(&harness, scope, "fan", "", time)?,
+                3 => {
+                    let key = if sequence.below(2) == 0 { "a.b" } else { "b.a" };
+                    publish(&harness, scope, "topic", key, time)?;
+                }
+                4..=6 => {
+                    let queue = classic[sequence.below(3) as usize];
+                    let maximum = 1 + sequence.below(6) as u32;
+                    let expected = scanned_classic_offsets(broker, scope, queue, maximum as usize);
+                    let BrokerReply::Deliveries(deliveries) =
+                        harness.apply(BrokerCommand::DeliverQueue {
+                            project: scope,
+                            queue: queue.to_owned(),
+                            offset: StreamOffset::First,
+                            maximum,
+                            owner: owners[sequence.below(2) as usize],
+                            consumer: 1 + sequence.below(2),
+                            automatic_ack: sequence.below(6) == 0,
+                            resolved_time_ms: time,
+                        })?
+                    else {
+                        return Err(Error::internal("delivery returned the wrong reply"));
+                    };
+                    assert_eq!(
+                        deliveries
+                            .iter()
+                            .map(|delivery| delivery.offset)
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "classic delivery order changed"
+                    );
+                }
+                7..=10 => {
+                    let queue = classic[sequence.below(3) as usize];
+                    let unacked = unacked_references(broker, scope, queue);
+                    if unacked.is_empty() {
+                        continue;
+                    }
+                    let (owner, consumer, tag) =
+                        unacked[sequence.below(unacked.len() as u64) as usize];
+                    let multiple = sequence.below(3) == 0;
+                    let command = match sequence.below(3) {
+                        0 => BrokerCommand::Ack {
+                            project: scope,
+                            queue: queue.to_owned(),
+                            owner,
+                            consumer,
+                            delivery_tag: tag,
+                            multiple,
+                        },
+                        kind => BrokerCommand::Nack {
+                            project: scope,
+                            queue: queue.to_owned(),
+                            owner,
+                            consumer,
+                            delivery_tag: tag,
+                            multiple,
+                            requeue: kind == 1,
+                        },
+                    };
+                    harness.apply(command)?;
+                }
+                11 => {
+                    harness.apply(BrokerCommand::ReleaseDeliveryLease {
+                        project: scope,
+                        owner: owners[sequence.below(2) as usize],
+                    })?;
+                }
+                12 => {
+                    let resolved_time_ms = if sequence.below(4) == 0 {
+                        time + DELIVERY_LEASE_MILLIS
+                    } else {
+                        time
+                    };
+                    harness.apply(BrokerCommand::Retain {
+                        project: scope,
+                        resolved_time_ms,
+                    })?;
+                }
+                _ => {
+                    harness.apply(BrokerCommand::PurgeQueue {
+                        project: scope,
+                        name: classic[sequence.below(3) as usize].to_owned(),
+                    })?;
+                }
+            }
+            assert_derived_state_matches_recount(broker);
+            for owner in owners {
+                let scanned = broker
+                    .queues
+                    .iter()
+                    .filter(|((candidate, _), queue)| {
+                        *candidate == project && queue.kind == QueueKind::Classic
+                    })
+                    .filter_map(|(_, queue)| broker.streams.get(&queue.stream))
+                    .flat_map(|stream| stream.records.iter())
+                    .any(|reference| {
+                        matches!(
+                            reference.delivery,
+                            DeliveryState::Unacked { owner: candidate, .. } if candidate == owner
+                        )
+                    });
+                assert_eq!(broker.owner_has_unacked(project, owner), scanned);
+            }
+        }
+        broker.validate_state()?;
+        assert!(
+            broker.streams.iter().any(|(_, stream)| {
+                stream.records.delivery.unacked.get() != 0
+                    && stream.records.delivery.settled.get() != 0
+            }),
+            "the run must leave mixed delivery states behind"
+        );
+
+        // A durable restore starts with unbuilt derived state; validation rebuilds it exactly.
+        let restored = harness.restore()?;
+        assert_derived_state_matches_recount(&restored);
+        for scope in [project, other] {
+            for name in ["work", "dead", "spare", "audit"] {
+                let before = broker.queue_info(scope, name).expect("queue");
+                let after = restored.queue_info(scope, name).expect("queue");
+                assert_eq!(
+                    (before.message_count, before.available_count),
+                    (after.message_count, after.available_count)
+                );
+            }
+            for owner in owners {
+                assert_eq!(
+                    broker.owner_has_unacked(scope, owner),
+                    restored.owner_has_unacked(scope, owner)
+                );
+            }
+        }
+
+        // Rows that bypassed the derived structures are reconciled by validation.
+        broker.unacked_owners.reconcile(&BTreeMap::new());
+        broker.bindings.1.reconcile(BTreeMap::new());
+        for (_, stream) in broker.streams.iter() {
+            stream
+                .records
+                .delivery
+                .built
+                .store(false, std::sync::atomic::Ordering::Release);
+            stream.records.delivery.ready.set(0);
+            stream.records.delivery.ready_floor.set(u64::MAX);
+        }
+        broker.validate_state()?;
+        assert_derived_state_matches_recount(broker);
+
+        // Deleting a queue with unacknowledged deliveries releases its owner counts.
+        harness.apply(BrokerCommand::DeleteQueue {
+            project,
+            name: "work".to_owned(),
+            if_unused: false,
+            if_empty: false,
+        })?;
+        assert_derived_state_matches_recount(broker);
+        broker.drop_project(other)?;
+        assert_derived_state_matches_recount(broker);
+        broker.validate_state()
+    }
+
+    #[test]
+    fn classic_delivery_starts_at_the_ready_floor_and_requeue_moves_it_back() -> Result<()> {
+        let project = ProjectId::random();
+        let harness = Harness::new()?;
+        let broker = &harness.broker;
+        create_queue(
+            &harness,
+            project,
+            "jobs",
+            QueueKind::Classic,
+            None,
+            keep_forever(),
+        )?;
+        // A long settled prefix: classic delivery must not revisit it on every fetch.
+        harness.apply(BrokerCommand::PublishAmqpUniformBatch {
+            project,
+            resolved_time_ms: 1,
+            exchange: String::new(),
+            routing_key: "jobs".to_owned(),
+            mandatory: false,
+            properties: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            payloads: (0..20_000_u32)
+                .map(|index| index.to_be_bytes().to_vec())
+                .collect(),
+        })?;
+        let owner = Uuid::new_v4();
+        let deliver = |maximum: u32, automatic_ack: bool| -> Result<Vec<u64>> {
+            let BrokerReply::Deliveries(deliveries) =
+                harness.apply(BrokerCommand::DeliverQueue {
+                    project,
+                    queue: "jobs".to_owned(),
+                    offset: StreamOffset::First,
+                    maximum,
+                    owner,
+                    consumer: 1,
+                    automatic_ack,
+                    resolved_time_ms: 2,
+                })?
+            else {
+                return Err(Error::internal("delivery returned the wrong reply"));
+            };
+            Ok(deliveries.iter().map(|delivery| delivery.offset).collect())
+        };
+        // The delivery result bound may split the prefix across several automatic-ack fetches.
+        let mut settled = 0;
+        loop {
+            let delivered = deliver(65_536, true)?;
+            if delivered.is_empty() {
+                break;
+            }
+            assert_eq!(delivered[0], settled as u64);
+            settled += delivered.len();
+        }
+        assert_eq!(settled, 20_000);
+        let records = &stream_of(broker, project, "jobs").records;
+        assert_eq!(records.delivery.ready_floor.get(), 20_000);
+        assert_eq!(records.delivery.unsettled_floor.get(), 20_000);
+        assert_eq!(records.ready_count(), 0);
+
+        for time in 3..7 {
+            publish(&harness, project, "", "jobs", time)?;
+        }
+        assert_eq!(deliver(3, false)?, vec![20_000, 20_001, 20_002]);
+        let records = &stream_of(broker, project, "jobs").records;
+        assert_eq!(records.delivery.ready_floor.get(), 20_003);
+        assert_eq!(records.delivery.unsettled_floor.get(), 20_000);
+
+        harness.apply(BrokerCommand::Nack {
+            project,
+            queue: "jobs".to_owned(),
+            owner,
+            consumer: 1,
+            delivery_tag: 20_002,
+            multiple: false,
+            requeue: true,
+        })?;
+        let records = &stream_of(broker, project, "jobs").records;
+        assert_eq!(records.delivery.ready_floor.get(), 20_001);
+        // The requeued reference is delivered before the newer one, exactly as a head scan would.
+        assert_eq!(deliver(2, false)?, vec![20_001, 20_003]);
+        harness.apply(BrokerCommand::Ack {
+            project,
+            queue: "jobs".to_owned(),
+            owner,
+            consumer: 1,
+            delivery_tag: 20_004,
+            multiple: true,
+        })?;
+        let records = &stream_of(broker, project, "jobs").records;
+        assert_eq!(records.delivery.unsettled_floor.get(), 20_004);
+        assert_eq!(records.unsettled_count(), 0);
+        assert!(!broker.owner_has_unacked(project, owner));
+        assert_derived_state_matches_recount(broker);
+
+        // A purge settles every ready reference and moves the floor to the log end.
+        for time in 7..10 {
+            publish(&harness, project, "", "jobs", time)?;
+        }
+        harness.apply(BrokerCommand::PurgeQueue {
+            project,
+            name: "jobs".to_owned(),
+        })?;
+        let records = &stream_of(broker, project, "jobs").records;
+        assert_eq!(records.delivery.ready_floor.get(), 20_007);
+        assert_eq!(records.ready_count(), 0);
+        assert_derived_state_matches_recount(broker);
+        broker.validate_state()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn binding_index_routes_exactly_like_a_full_binding_scan() -> Result<()> {
+        let projects = [ProjectId::random(), ProjectId::random()];
+        let harness = Harness::new()?;
+        let broker = &harness.broker;
+        let exchanges = [
+            ("direct", AmqpExchangeKind::Direct),
+            ("fanout", AmqpExchangeKind::Fanout),
+            ("topic", AmqpExchangeKind::Topic),
+        ];
+        let queues = ["q0", "q1", "q2", "q3"];
+        let keys = ["", "a", "b", "a.b", "a.*", "#", "*.b", "a.#"];
+        let probes = ["", "a", "b", "a.b", "a.b.c", "x.b"];
+        let check = |broker: &BrokerStateMachine| -> Result<()> {
+            assert_derived_state_matches_recount(broker);
+            for project in projects {
+                for (exchange, _) in exchanges {
+                    if !broker
+                        .exchanges
+                        .contains_key(&(project, exchange.to_owned()))
+                    {
+                        continue;
+                    }
+                    for probe in probes {
+                        assert_eq!(
+                            Some(broker.amqp_targets(project, exchange, probe)?),
+                            scanned_targets(broker, project, exchange, probe),
+                            "routing {exchange}/{probe}"
+                        );
+                    }
+                    let scanned_count = broker
+                        .bindings
+                        .iter()
+                        .filter(|((candidate, bound), _)| {
+                            *candidate == project && bound == exchange
+                        })
+                        .count();
+                    assert_eq!(
+                        broker.exchange_has_bindings(project, exchange),
+                        scanned_count != 0
+                    );
+                    let metrics = broker.exchange_metrics(project);
+                    let metric = metrics
+                        .iter()
+                        .find(|metric| metric.name == exchange)
+                        .expect("exchange metric");
+                    assert_eq!(metric.binding_count, scanned_count as u64);
+                    for queue in queues {
+                        for key in keys {
+                            let scanned = broker.bindings.iter().any(|(bound, binding)| {
+                                bound.0 == project
+                                    && binding.exchange == exchange
+                                    && binding.queue == queue
+                                    && binding.routing_key == key
+                            });
+                            assert_eq!(
+                                broker.binding_exists(project, exchange, queue, key),
+                                scanned
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut sequence = Sequence(0xD1B5_4A32_D192_ED03);
+        for _ in 0..400 {
+            let project = projects[sequence.below(2) as usize];
+            let (exchange, kind) = exchanges[sequence.below(3) as usize];
+            let queue = queues[sequence.below(4) as usize];
+            let key = keys[sequence.below(keys.len() as u64) as usize];
+            if !broker
+                .exchanges
+                .contains_key(&(project, exchange.to_owned()))
+            {
+                create_exchange(&harness, project, exchange, kind)?;
+            }
+            if !broker.queues.contains_key(&(project, queue.to_owned())) {
+                create_queue(
+                    &harness,
+                    project,
+                    queue,
+                    QueueKind::Classic,
+                    None,
+                    keep_forever(),
+                )?;
+            }
+            match sequence.below(10) {
+                0..=5 => bind(&harness, project, exchange, queue, key)?,
+                6 | 7 => {
+                    let exists = broker.binding_exists(project, exchange, queue, key);
+                    let unbound = harness.apply(BrokerCommand::UnbindQueue {
+                        project,
+                        exchange: exchange.to_owned(),
+                        queue: queue.to_owned(),
+                        routing_key: key.to_owned(),
+                    });
+                    assert_eq!(unbound.is_ok(), exists);
+                }
+                8 => {
+                    harness.apply(BrokerCommand::DeleteExchange {
+                        project,
+                        name: exchange.to_owned(),
+                        if_unused: false,
+                    })?;
+                }
+                _ => {
+                    harness.apply(BrokerCommand::DeleteQueue {
+                        project,
+                        name: queue.to_owned(),
+                        if_unused: false,
+                        if_empty: false,
+                    })?;
+                }
+            }
+            check(broker)?;
+        }
+        // Restored bindings are inserted beneath the index; validation rebuilds it.
+        check(&harness.restore()?)?;
+        broker.drop_project(projects[1])?;
+        check(broker)?;
         broker.validate_state()
     }
 }

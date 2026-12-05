@@ -1540,6 +1540,8 @@ pub fn sparse_node_states_after_mutations(
 pub struct TemporalReadView<'a> {
     base: Option<&'a TemporalStore>,
     appended: Vec<(EntityKind, u64, TemporalSample)>,
+    /// Statement clock used to apply each column's retention horizon to reads.
+    retention_now: Option<i64>,
 }
 
 impl<'a> TemporalReadView<'a> {
@@ -1547,7 +1549,40 @@ impl<'a> TemporalReadView<'a> {
         Self {
             base,
             appended: Vec::new(),
+            retention_now: None,
         }
+    }
+
+    /// Hides samples older than each column's retention horizon at `now`.
+    ///
+    /// A column only expires samples when it is written, so without this an idle column would
+    /// keep serving samples its declaration says are gone.
+    #[must_use]
+    pub const fn with_retention_clock(mut self, now: i64) -> Self {
+        self.retention_now = Some(now);
+        self
+    }
+
+    fn retained(
+        &self,
+        entity_kind: EntityKind,
+        target: u64,
+        property: PropertyId,
+    ) -> impl Fn(&TemporalSample) -> bool + use<> {
+        let horizon = self.retention_now.and_then(|now| {
+            self.base
+                .and_then(|base| base.retention_horizon(entity_kind, target, property, now))
+        });
+        move |sample: &TemporalSample| {
+            horizon.is_none_or(|oldest| sample.event_time_nanos >= oldest)
+        }
+    }
+
+    /// Whether any entity target declares `property` temporal. A property read only needs
+    /// target resolution and sample lookup when this is true.
+    pub fn declares_property(&self, property: PropertyId) -> bool {
+        self.base
+            .is_some_and(|base| !base.is_empty() && base.declares_property(property))
     }
 
     pub fn resolve_target(
@@ -1598,6 +1633,7 @@ impl<'a> TemporalReadView<'a> {
                     }),
             )
             .max_by_key(|sample| (sample.event_time_nanos, sample.sequence_index))
+            .filter(self.retained(entity_kind, target, property))
     }
 
     pub fn at_time(
@@ -1635,6 +1671,7 @@ impl<'a> TemporalReadView<'a> {
                     }),
             )
             .max_by_key(|sample| (sample.event_time_nanos, sample.sequence_index))
+            .filter(self.retained(entity_kind, target, property))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1680,6 +1717,7 @@ impl<'a> TemporalReadView<'a> {
                         .then_some(sample.clone())
                 }),
         );
+        samples.retain(self.retained(entity_kind, target, property));
         samples.sort_by_key(|sample| (sample.event_time_nanos, sample.sequence_index));
         Ok(samples)
     }

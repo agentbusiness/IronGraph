@@ -203,6 +203,24 @@ fn exactly_equivalent_integer(value: f64) -> Option<i64> {
     }
 }
 
+/// Key bytes for a node with this identity, as `append_value` writes them.
+pub fn append_node_identity(output: &mut Vec<u8>, id: u64) {
+    output.push(16);
+    output.extend_from_slice(&id.to_be_bytes());
+}
+
+/// Key bytes for a relationship with this identity, as `append_value` writes them.
+pub fn append_relationship_identity(output: &mut Vec<u8>, id: u64) {
+    output.push(17);
+    output.extend_from_slice(&id.to_be_bytes());
+}
+
+/// Header shared by lists and paths of `len` elements, as `append_value` writes it.
+pub fn append_list_header(output: &mut Vec<u8>, len: usize) {
+    output.push(18);
+    push_len(output, len);
+}
+
 fn push_len(output: &mut Vec<u8>, value: usize) {
     output.extend_from_slice(&u64::try_from(value).unwrap_or(u64::MAX).to_be_bytes());
 }

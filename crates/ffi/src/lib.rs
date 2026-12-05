@@ -33,6 +33,10 @@ type SharedConnection = Arc<RwLock<Option<Connection>>>;
 struct Registry {
     next: u64,
     connections: HashMap<u64, SharedConnection>,
+    /// Cancellation for embedded handles, reachable without the connection lock that a running
+    /// query holds. An entry outlives its connection until close has finished, so a cancel sent
+    /// while close is waiting still reaches the operation.
+    cancellers: HashMap<u64, irongraph_embedded::OperationCanceller>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -274,6 +278,9 @@ fn insert(connection: Connection) -> Result<Value> {
         .checked_add(1)
         .ok_or_else(|| Failure::new("INTERNAL", "handle identifiers exhausted"))?;
     let handle = registry.next;
+    if let Connection::Embedded(database) = &connection {
+        registry.cancellers.insert(handle, database.canceller());
+    }
     registry
         .connections
         .insert(handle, Arc::new(RwLock::new(Some(connection))));
@@ -290,6 +297,15 @@ fn connection(handle: u64, remove: bool) -> Result<SharedConnection> {
         registry.connections.get(&handle).cloned()
     };
     connection.ok_or_else(|| Failure::new("INVALID_HANDLE", "connection is closed or unknown"))
+}
+
+fn canceller(handle: u64) -> Result<Option<irongraph_embedded::OperationCanceller>> {
+    Ok(registry()
+        .lock()
+        .map_err(|_| Failure::new("INTERNAL", "handle registry is poisoned"))?
+        .cancellers
+        .get(&handle)
+        .cloned())
 }
 
 fn dispatch(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -320,12 +336,26 @@ fn dispatch(bytes: &[u8]) -> Result<Vec<u8>> {
         }
         Request::Close { handle } => {
             let shared = connection(handle, true)?;
-            let mut guard = shared
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(Connection::Embedded(database)) = guard.take() {
-                database.close().map_err(Failure::from)?;
+            // Close needs the connection exclusively; stop running operations first instead of
+            // waiting for them to finish on their own.
+            if let Some(canceller) = canceller(handle)? {
+                canceller.cancel_all();
             }
+            let closed = {
+                let mut guard = shared
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match guard.take() {
+                    Some(Connection::Embedded(database)) => database.close().map_err(Failure::from),
+                    _ => Ok(()),
+                }
+            };
+            registry()
+                .lock()
+                .map_err(|_| Failure::new("INTERNAL", "handle registry is poisoned"))?
+                .cancellers
+                .remove(&handle);
+            closed?;
             Ok(Value::Null)
         }
         Request::StreamAppend {
@@ -356,7 +386,10 @@ fn dispatch(bytes: &[u8]) -> Result<Vec<u8>> {
         Request::Cancel {
             handle,
             operation_id,
-        } => with_embedded(handle, |database| Ok(json!(database.cancel(&operation_id)))),
+        } => match canceller(handle)? {
+            Some(canceller) => Ok(json!(canceller.cancel(&operation_id))),
+            None => with_embedded(handle, |database| Ok(json!(database.cancel(&operation_id)))),
+        },
     }?;
     serialize_success(&result)
 }

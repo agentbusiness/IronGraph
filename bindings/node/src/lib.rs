@@ -242,6 +242,28 @@ unsafe fn convert_rows(
     let environment = napi::Env::from_raw(env);
     let json: Object = environment.get_global()?.get_named_property("JSON")?;
     let parse: Function<String, napi::Unknown> = json.get_named_property("parse")?;
+    // Large results arrive as one JSON text per row. Joining a chunk into a single JSON array and
+    // parsing it once yields the same values with one N-API call instead of a parse and an array
+    // store per row.
+    if values.iter().all(|row| matches!(row, RowOutput::Json(_))) {
+        let capacity = values
+            .iter()
+            .map(RowOutput::charge)
+            .fold(values.len().saturating_add(2), usize::saturating_add);
+        let mut joined = String::with_capacity(capacity);
+        joined.push('[');
+        for (index, row) in values.into_iter().enumerate() {
+            if index > 0 {
+                joined.push(',');
+            }
+            if let RowOutput::Json(text) = row {
+                joined.push_str(&text);
+            }
+        }
+        joined.push(']');
+        let rows = parse.call(joined)?;
+        return unsafe { ToNapiValue::to_napi_value(env, rows) };
+    }
     let mut rows = environment.create_array(u32::try_from(values.len()).map_err(node_error)?)?;
     for (index, row) in values.into_iter().enumerate() {
         let row = match row {
@@ -295,7 +317,8 @@ mod control_tests {
         };
         let closing = database.database.write().unwrap();
         assert!(database.status().is_err());
-        assert!(database.cancel("operation".to_owned()).is_err());
+        // Cancel reaches the operation registry directly, so it answers instead of failing.
+        assert!(!database.cancel("operation".to_owned()).unwrap());
         drop(closing);
         database.database.close().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
@@ -450,14 +473,9 @@ impl EmbeddedDatabase {
 
     #[napi]
     pub fn cancel(&self, operation_id: String) -> Result<bool> {
-        let guard = self
-            .database
-            .try_read()
-            .map_err(|_| node_error("database is closing"))?;
-        Ok(guard
-            .as_ref()
-            .ok_or_else(|| node_error("database is closed"))?
-            .cancel(&operation_id))
+        // Never waits for the database lock: a running query holds it, and close needs running
+        // operations to stop before it can proceed.
+        Ok(self.database.cancel(&operation_id))
     }
 
     #[napi]

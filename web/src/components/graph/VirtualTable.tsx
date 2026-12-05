@@ -1,5 +1,5 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import type { ResultColumn } from '../../types';
 import { formatValue } from '../../lib/format';
 import type { GraphSelection } from '../../lib/graphSelection';
@@ -78,6 +78,32 @@ function Cell({ value, selection, onSelect }: { value: unknown; selection?: Grap
   return <>{formatValue(value)}</>;
 }
 
+interface BodyCellProps {
+  value: unknown;
+  numeric: boolean;
+  width: number;
+  start: number;
+  selection?: GraphSelection;
+  onSelect?: (selection: GraphSelection) => void;
+}
+
+/**
+ * One table cell, memoized: a cell that stays on screen while the table scrolls keeps its
+ * formatted text instead of formatting its value again on every frame.
+ */
+const BodyCell = memo(function BodyCell({ value, numeric, width, start, selection, onSelect }: BodyCellProps) {
+  return (
+    <div
+      className={`virtual-cell${numeric ? ' num' : ''}`}
+      role="cell"
+      title={cellKind(value) === 'plain' ? formatValue(value, 2_000) : undefined}
+      style={{ width, transform: `translateX(${start}px)` }}
+    >
+      <Cell value={value} selection={selection} onSelect={onSelect} />
+    </div>
+  );
+});
+
 export function VirtualTable({ columns, rows, selection, onSelect }: Props) {
   const parentRef = useRef<HTMLDivElement>(null);
   const rowVirtualizer = useVirtualizer({
@@ -139,18 +165,16 @@ export function VirtualTable({ columns, rows, selection, onSelect }: Props) {
               {virtualColumns.map((virtualColumn) => {
                 const column = columns[virtualColumn.index];
                 if (!column) return null;
-                const value = row[virtualColumn.index];
-                const numeric = column.valueType !== undefined && NUMERIC_TYPES.has(column.valueType);
                 return (
-                  <div
-                    className={`virtual-cell${numeric ? ' num' : ''}`}
-                    role="cell"
+                  <BodyCell
                     key={column.name}
-                    title={cellKind(value) === 'plain' ? formatValue(value, 2_000) : undefined}
-                    style={{ width: virtualColumn.size, transform: `translateX(${virtualColumn.start}px)` }}
-                  >
-                    <Cell value={value} selection={selection} onSelect={onSelect} />
-                  </div>
+                    value={row[virtualColumn.index]}
+                    numeric={column.valueType !== undefined && NUMERIC_TYPES.has(column.valueType)}
+                    width={virtualColumn.size}
+                    start={virtualColumn.start}
+                    selection={selection}
+                    onSelect={onSelect}
+                  />
                 );
               })}
             </div>

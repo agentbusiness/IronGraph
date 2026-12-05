@@ -22,7 +22,8 @@ use super::{GraphMutation, GraphStore, NodeView, persistent::PagedVec};
 
 #[path = "concurrent_index.rs"]
 mod concurrent_index;
-use concurrent_index::{ConcurrentMap, EntryMap, Postings, ProfileCell, RelationshipScopeCell};
+pub(crate) use concurrent_index::Postings;
+use concurrent_index::{ConcurrentMap, EntryMap, ProfileCell, RelationshipScopeCell};
 
 /// Total-order key for indexable scalar values.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -134,6 +135,11 @@ impl RangeIndex {
     }
     fn exact_bounded(&self, key: &IndexKey, limit: usize) -> Vec<u32> {
         self.postings.bounded(key, limit)
+    }
+    /// Rows of exactly one key: a hash probe, never a scan of the whole index. `IndexKey`'s
+    /// ordering and hashing are derived together, so this equals `between(key, key)`.
+    pub fn exact(&self, key: &IndexKey) -> Option<RoaringBitmap> {
+        self.postings.rows(key)
     }
     pub fn between(
         &self,
@@ -4165,9 +4171,9 @@ impl IndexCatalog {
                 .map(|rows| rows.iter().collect())
                 .unwrap_or_default(),
             RuntimeIndex::Range(index) => index
-                .between(Some((&key, true)), Some((&key, true)))
-                .iter()
-                .collect(),
+                .exact(&key)
+                .map(|rows| rows.iter().collect())
+                .unwrap_or_default(),
             RuntimeIndex::Text(_) | RuntimeIndex::Vector { .. } => {
                 return Err(Error::new(
                     ErrorCode::CorruptStorage,
@@ -4323,9 +4329,9 @@ impl IndexCatalog {
                         .map(|rows| rows.iter().collect())
                         .unwrap_or_default(),
                     RuntimeIndex::Range(index) => index
-                        .between(Some((&key, true)), Some((&key, true)))
-                        .iter()
-                        .collect(),
+                        .exact(&key)
+                        .map(|rows| rows.iter().collect())
+                        .unwrap_or_default(),
                     RuntimeIndex::Text(_) | RuntimeIndex::Vector { .. } => {
                         return Err(Error::new(
                             ErrorCode::CorruptStorage,
@@ -5359,6 +5365,20 @@ mod concurrent_tests {
                 .collect::<Vec<_>>(),
             vec![4]
         );
+        // An exact probe equals the closed single-key range, including float zero signs.
+        range.insert(&ScalarValue::Float(OrderedFloat(0.0)), 6)?;
+        range.insert(&ScalarValue::Float(OrderedFloat(-0.0)), 8)?;
+        for key in [
+            IndexKey::Integer(5),
+            IndexKey::Integer(6),
+            IndexKey::Float(OrderedFloat(0.0)),
+            IndexKey::Float(OrderedFloat(-0.0)),
+        ] {
+            assert_eq!(
+                range.exact(&key).unwrap_or_default(),
+                range.between(Some((&key, true)), Some((&key, true)))
+            );
+        }
         let text = TextIndex::default();
         text.upsert(2, "complete long owner text");
         let alias = text.clone();

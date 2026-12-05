@@ -106,6 +106,10 @@ pub enum PhysicalOperator {
     },
     BuiltinProcedure(CallClause),
     Finish,
+    /// Ends the predicate list of the preceding OPTIONAL MATCH. Filters after it come from a
+    /// FILTER clause and remove null-extended rows instead of deciding whether the optional
+    /// pattern matched. It passes rows through unchanged.
+    OptionalPredicateBoundary,
     Administrative(Statement),
 }
 
@@ -161,6 +165,21 @@ pub enum ScanAccessPath {
         value: Expression,
         estimated_rows: u64,
     },
+}
+
+/// True when the FILTER clause at `cursor` belongs to an OPTIONAL MATCH's scope: the nearest
+/// preceding MATCH, looking back only across WHERE, LET, and FILTER clauses, is optional.
+fn filter_follows_optional_match(clauses: &[Clause], cursor: usize) -> bool {
+    clauses[..cursor]
+        .iter()
+        .rev()
+        .find(|clause| {
+            !matches!(
+                clause,
+                Clause::Where(_) | Clause::Let(_) | Clause::Filter(_)
+            )
+        })
+        .is_some_and(|clause| matches!(clause, Clause::Match { optional: true, .. }))
 }
 
 pub fn plan(bound: BoundQuery) -> Result<PhysicalPlan> {
@@ -382,6 +401,7 @@ fn validate_operator_existential_subqueries(
             }
             PhysicalOperator::CardinalityCheckpoint { .. }
             | PhysicalOperator::Finish
+            | PhysicalOperator::OptionalPredicateBoundary
             | PhysicalOperator::Administrative(_) => {}
         }
     }
@@ -1108,7 +1128,13 @@ fn lower(clauses: &[Clause]) -> Vec<PhysicalOperator> {
                 }
             }
             Clause::Filter(expression) => {
-                operators.push(PhysicalOperator::Filter(expression.clone()))
+                // WHERE attached to OPTIONAL MATCH and a later FILTER both lower to `Filter`.
+                // Only the former decides whether the optional pattern matched; the boundary
+                // keeps the executor from treating a FILTER as that predicate.
+                if filter_follows_optional_match(clauses, cursor) {
+                    operators.push(PhysicalOperator::OptionalPredicateBoundary);
+                }
+                operators.push(PhysicalOperator::Filter(expression.clone()));
             }
             Clause::Create(patterns) => operators.extend(
                 patterns

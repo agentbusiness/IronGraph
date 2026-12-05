@@ -143,6 +143,54 @@ impl BrokerMemoryReservation {
         Ok(())
     }
 
+    /// Waits until this reservation covers `bytes`.
+    ///
+    /// Growth releases the units already held and acquires the full amount in one fair wait, so a
+    /// connection never holds part of the budget while it waits for more. Concurrent connections
+    /// therefore queue for capacity instead of deadlocking on partial reservations, and pressure
+    /// delays a request rather than failing it.
+    pub(crate) async fn grow_to(&mut self, bytes: usize) -> Result<()> {
+        let desired = self.governor.validate_units(bytes)?;
+        let released = {
+            let mut state = self.state.lock();
+            if desired <= state.units {
+                return Ok(());
+            }
+            state.units = 0;
+            state.permit.take()
+        };
+        drop(released);
+        let acquired = Arc::clone(&self.governor.units)
+            .acquire_many_owned(desired)
+            .await
+            .map_err(|_| Error::internal("broker memory governor closed"))?;
+        let mut state = self.state.lock();
+        if let Some(permit) = state.permit.as_mut() {
+            permit.merge(acquired);
+        } else {
+            state.permit = Some(acquired);
+        }
+        state.units = state.units.saturating_add(desired);
+        Ok(())
+    }
+
+    /// Returns reserved capacity above `bytes` to the process budget.
+    pub(crate) fn shrink_to(&mut self, bytes: usize) -> Result<()> {
+        let desired = bytes_to_units(bytes)?;
+        let mut state = self.state.lock();
+        if desired >= state.units {
+            return Ok(());
+        }
+        let surplus = state.units - desired;
+        let released = state
+            .permit
+            .as_mut()
+            .and_then(|permit| permit.split(surplus as usize));
+        drop(released);
+        state.units = desired;
+        Ok(())
+    }
+
     /// Runs non-cancellable blocking work while a cloned reservation remains owned by the
     /// blocking closure. Aborting the async waiter therefore cannot release memory accounting
     /// before the blocking allocation and its result are dropped.
@@ -303,6 +351,63 @@ mod tests {
                 .map_err(|error| Error::internal(format!("governor worker failed: {error}")))?;
         }
         assert_eq!(governor.available_bytes(), CAPACITY * BYTE_QUANTUM);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shrinking_returns_capacity_and_growing_waits_instead_of_failing() -> Result<()> {
+        let governor = Arc::new(BrokerMemoryGovernor::new(4 * BYTE_QUANTUM)?);
+        let mut first = governor.reserve(3 * BYTE_QUANTUM).await?;
+        first.shrink_to(BYTE_QUANTUM)?;
+        assert_eq!(first.reserved_bytes(), BYTE_QUANTUM);
+        assert_eq!(governor.available_bytes(), 3 * BYTE_QUANTUM);
+        let mut second = governor.reserve(3 * BYTE_QUANTUM).await?;
+        // The budget is exhausted: growth waits for capacity rather than returning an error.
+        let pending = tokio::spawn(async move {
+            first.grow_to(2 * BYTE_QUANTUM).await?;
+            Ok::<_, Error>(first)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!pending.is_finished());
+        second.shrink_to(BYTE_QUANTUM)?;
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+            .await
+            .map_err(|_| Error::internal("growth never acquired released capacity"))?
+            .map_err(|error| Error::internal(error.to_string()))??;
+        assert_eq!(first.reserved_bytes(), 2 * BYTE_QUANTUM);
+        assert_eq!(second.reserved_bytes(), BYTE_QUANTUM);
+        assert_eq!(governor.available_bytes(), BYTE_QUANTUM);
+        drop((first, second));
+        assert_eq!(governor.available_bytes(), 4 * BYTE_QUANTUM);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn competing_growth_never_deadlocks_on_partial_reservations() -> Result<()> {
+        let governor = Arc::new(BrokerMemoryGovernor::new(4 * BYTE_QUANTUM)?);
+        let mut first = governor.reserve(2 * BYTE_QUANTUM).await?;
+        let mut second = governor.reserve(2 * BYTE_QUANTUM).await?;
+        // Each connection needs the whole budget while holding half of it.
+        let first_task = tokio::spawn(async move {
+            first.grow_to(4 * BYTE_QUANTUM).await?;
+            Ok::<_, Error>(first)
+        });
+        tokio::task::yield_now().await;
+        let second_task = tokio::spawn(async move {
+            second.grow_to(4 * BYTE_QUANTUM).await?;
+            Ok::<_, Error>(second)
+        });
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), first_task)
+            .await
+            .map_err(|_| Error::internal("first growth deadlocked"))?
+            .map_err(|error| Error::internal(error.to_string()))??;
+        assert_eq!(first.reserved_bytes(), 4 * BYTE_QUANTUM);
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), second_task)
+            .await
+            .map_err(|_| Error::internal("second growth deadlocked"))?
+            .map_err(|error| Error::internal(error.to_string()))??;
+        assert_eq!(second.reserved_bytes(), 4 * BYTE_QUANTUM);
         Ok(())
     }
 }

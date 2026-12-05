@@ -125,6 +125,7 @@ fn state<'a>(context: &ExecutionContext<'a>) -> Result<ExecutionState<'a>> {
         resident_backend: None,
         allow_context_backend: false,
         existential_subquery_depth: 0,
+        existential_plans: std::collections::HashMap::new(),
         initial_scan_cap: None,
     })
 }
@@ -192,7 +193,7 @@ fn single_endpoint_lookup_preserves_payload_allocation() -> Result<()> {
     let mut state = state(&ctx)?;
     let payload = vec![BindingValue::Value(ResultValue::Scalar(ScalarValue::Integer(7))); 65536];
     let pointer = payload.as_ptr();
-    let row = Row::from([("payload".into(), BindingValue::List(payload))]);
+    let row = Row::from([("payload".into(), BindingValue::List(payload.into()))]);
     let plan = plan(bind_with_parameters(
         parse("MATCH (n:Code {sid: 7}) RETURN n")?,
         graph.catalog(),

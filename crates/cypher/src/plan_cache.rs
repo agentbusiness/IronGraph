@@ -5,7 +5,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{
@@ -19,9 +22,9 @@ use super::{BindCapabilities, PhysicalPlan, ResultValue, Symbol, TokenKind, lex}
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 512;
 
-static CACHE: LazyLock<Mutex<PlanCache>> = LazyLock::new(|| Mutex::new(PlanCache::default()));
+static CACHE: LazyLock<PlanCache> = LazyLock::new(PlanCache::default);
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlanCacheKey {
     project: ProjectId,
     normalized_source: Arc<[u8]>,
@@ -43,7 +46,7 @@ pub struct PlanCacheKey {
 /// generation/capability guard points to the normalized full key, so the ordinary repeated-query
 /// path returns the prepared plan without repeating frontend or statistics work. A differently
 /// formatted equivalent query still converges at the normalized full-key lookup after parsing.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EarlyPlanCacheKey {
     project: ProjectId,
     raw_source: Arc<[u8]>,
@@ -155,14 +158,13 @@ impl EarlyPlanCacheKey {
     }
 }
 
-#[derive(Clone)]
 struct CachedPlan {
-    plan: PhysicalPlan,
+    plan: Arc<PhysicalPlan>,
     /// Pre-optimization adaptive decision. Optimized plans intentionally lose some source-shape
     /// detail, so execution must consume this cached decision rather than trying to infer it again.
     force_host_adaptive: bool,
     estimated_bytes: usize,
-    last_used: u64,
+    last_used: AtomicU64,
     /// Parameter bindings this plan was specialized against, and therefore only valid for.
     ///
     /// The key deliberately records parameters by *shape* — type and a coarse magnitude or length
@@ -175,31 +177,34 @@ struct CachedPlan {
     specialized_parameters: BTreeMap<String, ResultValue>,
 }
 
+/// Lookups are lock-free: concurrent identical queries all hit, and a stalled maintainer never
+/// delays a query. Inserts and eviction serialize on `maintenance`, which guards the byte total;
+/// an insert that finds it held is skipped, because the plan is already in hand and the next
+/// execution inserts it.
 #[derive(Default)]
 struct PlanCache {
-    entries: BTreeMap<PlanCacheKey, CachedPlan>,
-    early: BTreeMap<EarlyPlanCacheKey, PlanCacheKey>,
-    bytes: usize,
-    clock: u64,
+    entries: papaya::HashMap<PlanCacheKey, Arc<CachedPlan>>,
+    early: papaya::HashMap<EarlyPlanCacheKey, PlanCacheKey>,
+    maintenance: Mutex<usize>,
+    clock: AtomicU64,
 }
 
 impl PlanCache {
     fn get_early(
-        &mut self,
+        &self,
         key: &EarlyPlanCacheKey,
         parameters: &BTreeMap<String, ResultValue>,
-    ) -> Option<(PhysicalPlan, bool)> {
-        let full = self.early.get(key)?.clone();
+    ) -> Option<(Arc<PhysicalPlan>, bool)> {
+        let full = self.early.pin().get(key)?.clone();
         self.get(&full, parameters)
     }
 
     fn get(
-        &mut self,
+        &self,
         key: &PlanCacheKey,
         parameters: &BTreeMap<String, ResultValue>,
-    ) -> Option<(PhysicalPlan, bool)> {
-        self.clock = self.clock.wrapping_add(1);
-        let entry = self.entries.get_mut(key)?;
+    ) -> Option<(Arc<PhysicalPlan>, bool)> {
+        let entry = Arc::clone(self.entries.pin().get(key)?);
         if entry
             .specialized_parameters
             .iter()
@@ -209,15 +214,17 @@ impl PlanCache {
             // re-plan rather than returning a plan that answers a different question.
             return None;
         }
-        entry.last_used = self.clock;
-        Some((entry.plan.clone(), entry.force_host_adaptive))
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        entry.last_used.store(tick, Ordering::Relaxed);
+        // A shared handle: a lookup costs a hash probe and a reference count, never a plan copy.
+        Some((Arc::clone(&entry.plan), entry.force_host_adaptive))
     }
 
     fn insert(
-        &mut self,
+        &self,
         early_key: EarlyPlanCacheKey,
         key: PlanCacheKey,
-        plan: PhysicalPlan,
+        plan: Arc<PhysicalPlan>,
         force_host_adaptive: bool,
         specialized_parameters: BTreeMap<String, ResultValue>,
     ) {
@@ -226,35 +233,46 @@ impl PlanCache {
         if estimated_bytes > MAX_CACHE_BYTES {
             return;
         }
-        self.clock = self.clock.wrapping_add(1);
-        if let Some(previous) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(previous.estimated_bytes);
+        let mut bytes = match self.maintenance.try_lock() {
+            Ok(bytes) => bytes,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let entries = self.entries.pin();
+        let early = self.early.pin();
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if let Some(previous) = entries.remove(&key) {
+            *bytes = bytes.saturating_sub(previous.estimated_bytes);
+            early.retain(|_, full| full != &key);
         }
-        self.bytes = self.bytes.saturating_add(estimated_bytes);
-        self.early.retain(|_, full| full != &key);
-        self.early.insert(early_key, key.clone());
-        self.entries.insert(
+        *bytes = bytes.saturating_add(estimated_bytes);
+        early.insert(early_key, key.clone());
+        entries.insert(
             key,
-            CachedPlan {
+            Arc::new(CachedPlan {
                 plan,
                 force_host_adaptive,
                 estimated_bytes,
-                last_used: self.clock,
+                last_used: AtomicU64::new(tick),
                 specialized_parameters,
-            },
+            }),
         );
-        while self.bytes > MAX_CACHE_BYTES || self.entries.len() > MAX_CACHE_ENTRIES {
-            let Some(oldest) = self
-                .entries
+        while *bytes > MAX_CACHE_BYTES || entries.len() > MAX_CACHE_ENTRIES {
+            let Some(oldest) = entries
                 .iter()
-                .min_by_key(|(key, entry)| (entry.last_used, *key))
+                .min_by(|(left_key, left), (right_key, right)| {
+                    left.last_used
+                        .load(Ordering::Relaxed)
+                        .cmp(&right.last_used.load(Ordering::Relaxed))
+                        .then_with(|| left_key.cmp(right_key))
+                })
                 .map(|(key, _)| key.clone())
             else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.early.retain(|_, full| full != &oldest);
-                self.bytes = self.bytes.saturating_sub(removed.estimated_bytes);
+            if let Some(removed) = entries.remove(&oldest) {
+                early.retain(|_, full| full != &oldest);
+                *bytes = bytes.saturating_sub(removed.estimated_bytes);
             }
         }
     }
@@ -263,44 +281,31 @@ impl PlanCache {
 pub fn get(
     key: &PlanCacheKey,
     parameters: &BTreeMap<String, ResultValue>,
-) -> Option<(PhysicalPlan, bool)> {
-    cache()?.get(key, parameters)
+) -> Option<(Arc<PhysicalPlan>, bool)> {
+    CACHE.get(key, parameters)
 }
 
 pub fn get_early(
     key: &EarlyPlanCacheKey,
     parameters: &BTreeMap<String, ResultValue>,
-) -> Option<(PhysicalPlan, bool)> {
-    cache()?.get_early(key, parameters)
+) -> Option<(Arc<PhysicalPlan>, bool)> {
+    CACHE.get_early(key, parameters)
 }
 
 pub fn insert(
     early_key: EarlyPlanCacheKey,
     key: PlanCacheKey,
-    plan: PhysicalPlan,
+    plan: Arc<PhysicalPlan>,
     force_host_adaptive: bool,
     specialized_parameters: BTreeMap<String, ResultValue>,
 ) {
-    let Some(mut cache) = cache() else {
-        return;
-    };
-    cache.insert(
+    CACHE.insert(
         early_key,
         key,
         plan,
         force_host_adaptive,
         specialized_parameters,
     );
-}
-
-/// Cache access is optional. A busy cache never delays canonical reads or planning;
-/// admission is dropped and lookup falls back to ordinary bounded planning scratch.
-fn cache() -> Option<std::sync::MutexGuard<'static, PlanCache>> {
-    match CACHE.try_lock() {
-        Ok(cache) => Some(cache),
-        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
 }
 
 fn estimated_plan_bytes(key: &PlanCacheKey, plan: &PhysicalPlan) -> usize {
@@ -324,6 +329,14 @@ fn normalized_source(source: &str) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(source.len());
     for token in tokens {
         match token.kind {
+            // A backtick-quoted name is never a keyword, so `true` and `` `true` `` must not share
+            // a plan.
+            TokenKind::Identifier(value)
+                if source.as_bytes().get(token.span.start) == Some(&b'`') =>
+            {
+                output.push(7);
+                push_bytes(&mut output, value.as_bytes());
+            }
             TokenKind::Identifier(value) => {
                 output.push(0);
                 push_bytes(&mut output, value.as_bytes());
@@ -501,14 +514,24 @@ fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Arc};
 
     use crate::{ProjectId, ScalarValue, cypher::ResultValue, execution::BackendKind};
 
     use super::{BindCapabilities, EarlyPlanCacheKey, PlanCacheKey};
 
+    /// Serializes the tests that hold or observe the process-wide cache maintainer.
+    static GLOBAL_CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn global_cache() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn canonical_query_finishes_while_cache_writer_is_paused() -> crate::Result<()> {
+        let _serial = global_cache();
         let graph = crate::graph::GraphStore::default();
         graph.insert_node(crate::graph::NodeInput {
             id: crate::NodeId(1),
@@ -517,11 +540,12 @@ mod tests {
             labels: Vec::new(),
             properties: Vec::new(),
         })?;
-        // Deliberately hold the cache writer across the complete canonical query.
+        // Deliberately hold the cache maintainer across the complete canonical query.
         let guard = super::CACHE
+            .maintenance
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(super::cache().is_none());
+        assert!(super::CACHE.maintenance.try_lock().is_err());
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::scope(|scope| -> crate::Result<()> {
             let reader = scope.spawn(|| {
@@ -572,6 +596,104 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_write_keeps_the_cached_plan_and_returns_fresh_results() -> crate::Result<()> {
+        let _serial = global_cache();
+        let graph = crate::graph::GraphStore::default();
+        let label = graph.catalog().intern_label("Item")?;
+        let insert = |id: u64| {
+            graph.insert_node(crate::graph::NodeInput {
+                id: crate::NodeId(id),
+                layer: crate::Layer::Observed,
+                revision: id,
+                labels: vec![label],
+                properties: Vec::new(),
+            })
+        };
+        for id in 1..=5 {
+            insert(id)?;
+        }
+        // A unique project isolates this test's entries in the process-wide cache.
+        let project = ProjectId(uuid::Uuid::new_v4());
+        let mut statistics = crate::graph::StatisticsSnapshot::collect(&graph);
+        let run = |statistics: &crate::graph::StatisticsSnapshot| -> crate::Result<i64> {
+            let mut context = super::super::ExecutionContext {
+                project_id: project,
+                graph: &graph,
+                binding_catalog: graph.catalog(),
+                prior_graph_mutations: &[],
+                temporal: None,
+                prior_temporal_mutations: &[],
+                vector_indexes: BTreeMap::new(),
+                scalar_indexes: None,
+                text_embedding: None,
+                parameters: BTreeMap::new(),
+                bookmark: crate::Bookmark {
+                    term: 0,
+                    index: graph.revision(),
+                },
+                mutation_revision: graph.revision() + 1,
+                resolved_time_nanos: 0,
+                transaction_time_nanos: None,
+                next_node_id: 100,
+                next_edge_id: 1,
+                predicate_versions: BTreeMap::new(),
+                capabilities: BindCapabilities::default(),
+                max_result_rows: 100,
+                max_batch_rows: 100,
+                optimizer_statistics: Some(statistics),
+                backend: None,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+                deadline: None,
+                resolved_query_at_time_nanos: None,
+            };
+            let output = super::super::QueryEngine.execute(
+                "MATCH (n:Item) RETURN id(n) AS id ORDER BY id",
+                &mut context,
+            )?;
+            Ok(output
+                .result
+                .batches
+                .iter()
+                .map(|batch| batch.row_count as i64)
+                .sum())
+        };
+        let cached = || {
+            super::CACHE
+                .entries
+                .pin()
+                .iter()
+                .filter(|(key, _)| key.project == project)
+                .map(|(key, entry)| (key.statistics_revision, Arc::as_ptr(&entry.plan) as usize))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&statistics)?, 5);
+        let planned = cached();
+        assert_eq!(planned.len(), 1);
+        insert(6)?;
+        statistics.refresh_counts(&graph, statistics.index_generation);
+        assert_eq!(
+            run(&statistics)?,
+            6,
+            "a cached plan must still read current data"
+        );
+        assert_eq!(
+            cached(),
+            planned,
+            "a write inside one count bucket must not replan"
+        );
+        insert(7)?;
+        insert(8)?;
+        statistics.refresh_counts(&graph, statistics.index_generation);
+        assert_eq!(run(&statistics)?, 8);
+        assert_eq!(
+            cached().len(),
+            2,
+            "crossing a power of two plans against new statistics"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prepared_plan_cache_hot_path_guards_early_lookup() -> crate::Result<()> {
         let project = ProjectId(uuid::Uuid::nil());
         let catalog = crate::graph::NameCatalog::default();
@@ -619,8 +741,14 @@ mod tests {
             read_only: true,
             dependencies: Vec::new(),
         };
-        let mut cache = super::PlanCache::default();
-        cache.insert(early.clone(), full, plan, true, BTreeMap::new());
+        let cache = super::PlanCache::default();
+        cache.insert(
+            early.clone(),
+            full,
+            std::sync::Arc::new(plan),
+            true,
+            BTreeMap::new(),
+        );
         let (_, force_host_adaptive) = cache
             .get_early(&early, &parameters)
             .ok_or_else(|| crate::Error::internal("prepared plan cache missed its hot key"))?;
@@ -673,7 +801,7 @@ mod tests {
             100,
         )?;
         assert_ne!(spaced_early, early);
-        assert_eq!(cache.early.get(&early), Some(&spaced_full));
+        assert_eq!(cache.early.pin().get(&early), Some(&spaced_full));
         Ok(())
     }
 
@@ -776,11 +904,11 @@ mod tests {
             read_only: true,
             dependencies: Vec::new(),
         };
-        let mut cache = super::PlanCache::default();
+        let cache = super::PlanCache::default();
         cache.insert(
             early.clone(),
             key.clone(),
-            empty_plan(),
+            std::sync::Arc::new(empty_plan()),
             false,
             name.clone(),
         );
@@ -795,8 +923,14 @@ mod tests {
         );
 
         // A plan that folded nothing keeps sharing across every binding of the same shape.
-        let mut unspecialized = super::PlanCache::default();
-        unspecialized.insert(early, key.clone(), empty_plan(), false, BTreeMap::new());
+        let unspecialized = super::PlanCache::default();
+        unspecialized.insert(
+            early,
+            key.clone(),
+            std::sync::Arc::new(empty_plan()),
+            false,
+            BTreeMap::new(),
+        );
         assert!(unspecialized.get(&key, &name).is_some());
         assert!(unspecialized.get(&key, &kind).is_some());
         Ok(())

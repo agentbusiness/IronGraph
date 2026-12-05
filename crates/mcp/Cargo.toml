@@ -9,6 +9,7 @@ build = "build.rs"
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8.8"
+chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 irongraph-client = { path = "../client" }
 irongraph-server = { path = "../server", default-features = false }

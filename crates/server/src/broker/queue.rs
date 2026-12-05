@@ -160,8 +160,21 @@ impl QueueServer {
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
-                    let (stream, peer) = accepted?;
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            crate::protocol::pause_after_accept_error("amqp", &error).await;
+                            continue;
+                        }
+                    };
                     if !peer.ip().is_loopback() {
+                        continue;
+                    }
+                    // Deliveries and confirms are small frames; Nagle would hold each behind
+                    // the previous one's acknowledgement. A socket the peer already reset cannot
+                    // take options; drop only that connection.
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::debug!(%error, "dropping AMQP connection that rejected TCP_NODELAY");
                         continue;
                     }
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -572,6 +585,10 @@ where
     let mut publish_flush_tick = tokio::time::interval(PUBLISH_FLUSH_INTERVAL);
     publish_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     publish_flush_tick.tick().await;
+    // The flush timer is polled only while publishes wait. It is restarted when the first one
+    // becomes ready, so a waiting batch still flushes within one interval while an idle
+    // connection takes no timer wakeups.
+    let mut publish_flush_armed = false;
     let mut last_received = Instant::now();
     let mut last_sent = Instant::now();
     let outcome = 'connection: loop {
@@ -705,25 +722,30 @@ where
                                 }
                             }
                         }
+                        if state.ready_publishes.is_empty() {
+                            publish_flush_armed = false;
+                        } else if !publish_flush_armed {
+                            publish_flush_tick.reset();
+                            publish_flush_armed = true;
+                        }
                     }
                     Err(error) => break Err(error.into()),
                 }
             }
-            _ = publish_flush_tick.tick() => {
-                if !state.ready_publishes.is_empty() {
-                    match flush_ready_publishes(&mut state, &coordinator, &mut writer).await {
-                        Ok(HandleOutcome::Continue) => last_sent = Instant::now(),
-                        Ok(_) => {}
-                        Err(error) => {
-                            let error_channel = error_channel(&error);
-                            let _ = send_protocol_error(
-                                &mut writer,
-                                error_channel,
-                                state.negotiated_frame_max,
-                                &error,
-                            ).await;
-                            break Ok(());
-                        }
+            _ = publish_flush_tick.tick(), if !state.ready_publishes.is_empty() => {
+                publish_flush_armed = false;
+                match flush_ready_publishes(&mut state, &coordinator, &mut writer).await {
+                    Ok(HandleOutcome::Continue) => last_sent = Instant::now(),
+                    Ok(_) => {}
+                    Err(error) => {
+                        let error_channel = error_channel(&error);
+                        let _ = send_protocol_error(
+                            &mut writer,
+                            error_channel,
+                            state.negotiated_frame_max,
+                            &error,
+                        ).await;
+                        break Ok(());
                     }
                 }
             }
@@ -753,7 +775,8 @@ where
                     }
                 }
             }
-            _ = pump_tick.tick(), if state.phase == ConnectionPhase::Open => {
+            _ = pump_tick.tick(), if state.phase == ConnectionPhase::Open
+                && pump_has_work(&state, writer.buffer()) => {
                 if let Err(error) = renew_delivery_lease_if_due(&mut state, &coordinator).await {
                     let _ = send_protocol_error(
                         &mut writer,
@@ -4776,6 +4799,18 @@ async fn cleanup_channel(
     }
 }
 
+/// Whether a pump tick can do anything: deliver to a consumer, renew the lease of an
+/// outstanding delivery, or flush bytes a handler left buffered (a `basic.get` body). An idle
+/// connection therefore takes no pump wakeups.
+fn pump_has_work(state: &ConnectionState, buffered: &[u8]) -> bool {
+    state.consumer_count > 0
+        || !buffered.is_empty()
+        || state
+            .channels
+            .values()
+            .any(|channel| !channel.outstanding.is_empty())
+}
+
 fn has_classic_outstanding(state: &ConnectionState) -> bool {
     state.channels.values().any(|channel| {
         channel
@@ -4896,6 +4931,101 @@ mod tests {
             );
         }
         channel
+    }
+
+    #[tokio::test]
+    async fn pipelined_publishes_flush_on_the_armed_timer_every_time() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let project = ProjectId::random();
+            let test_coordinator = Arc::new(TestCoordinator::new()?);
+            let coordinator: Arc<dyn BrokerCoordinator> = test_coordinator.clone();
+            let (mut client_io, shutdown, server) = open_test_peer(project, coordinator, 0).await?;
+            let mut queue = Writer::method(CLASS_QUEUE, 10);
+            queue.u16(0);
+            queue.short_string("work")?;
+            queue.u8(0x02);
+            queue.field_table(&BTreeMap::new())?;
+            send_test_method(&mut client_io, 1, &queue).await?;
+            assert_method(&read_test_frame(&mut client_io).await?, CLASS_QUEUE, 11)?;
+            let mut confirm = Writer::method(CLASS_CONFIRM, 10);
+            confirm.u8(0);
+            send_test_method(&mut client_io, 1, &confirm).await?;
+            assert_method(&read_test_frame(&mut client_io).await?, CLASS_CONFIRM, 11)?;
+
+            let mut sequence = 0_u64;
+            // Several publishes in one socket write stay batched until the flush timer fires;
+            // a lone publish flushes at once. The timer must re-arm after every flush.
+            for batch in [3_u64, 1, 2, 4] {
+                let mut pipelined = Vec::new();
+                for index in 0..batch {
+                    let mut publish = Writer::method(CLASS_BASIC, 40);
+                    publish.u16(0);
+                    publish.short_string("")?;
+                    publish.short_string("work")?;
+                    publish.u8(0);
+                    write_frame(
+                        &mut pipelined,
+                        FRAME_METHOD,
+                        1,
+                        publish.as_slice(),
+                        SERVER_FRAME_MAX,
+                    )
+                    .await?;
+                    let body = index.to_be_bytes();
+                    let mut header = Writer::new();
+                    header.u16(CLASS_BASIC);
+                    header.u16(0);
+                    header.u64(body.len() as u64);
+                    BasicProperties::default().encode(&mut header)?;
+                    write_frame(
+                        &mut pipelined,
+                        FRAME_HEADER,
+                        1,
+                        header.as_slice(),
+                        SERVER_FRAME_MAX,
+                    )
+                    .await?;
+                    write_frame(&mut pipelined, FRAME_BODY, 1, &body, SERVER_FRAME_MAX).await?;
+                }
+                client_io.write_all(&pipelined).await?;
+                sequence += batch;
+                let ack = read_test_frame(&mut client_io).await?;
+                assert_method(&ack, CLASS_BASIC, 80)?;
+                let mut reader = Reader::new(&ack.payload);
+                let _class = reader.u16().map_err(protocol_error)?;
+                let _method = reader.u16().map_err(protocol_error)?;
+                assert_eq!(reader.u64().map_err(protocol_error)?, sequence);
+                tokio::time::sleep(PUBLISH_FLUSH_INTERVAL * 4).await;
+            }
+            let info = test_coordinator
+                .broker
+                .lock()
+                .queue_info(project, "work")
+                .expect("queue exists");
+            assert_eq!(info.message_count, sequence);
+            shutdown.cancel();
+            server
+                .await
+                .map_err(|error| Error::internal(error.to_string()))??;
+            Ok::<_, Error>(())
+        })
+        .await
+        .map_err(|_| Error::internal("pipelined publishes were never confirmed"))?
+    }
+
+    #[test]
+    fn idle_connection_pump_has_no_work_until_something_can_be_sent() {
+        let mut state = ConnectionState::new(ProjectId::random(), TransportTrust::Loopback);
+        state.channels.insert(1, ChannelState::new());
+        assert!(!pump_has_work(&state, &[]));
+        // Bytes a handler left buffered (a `basic.get` body) are flushed by the next pump.
+        assert!(pump_has_work(&state, b"buffered"));
+        // A `basic.get` delivery awaiting acknowledgement needs lease renewal.
+        state.channels.insert(2, channel_with(&[(1, "jobs", 0, 1)]));
+        assert!(pump_has_work(&state, &[]));
+        state.channels.remove(&2);
+        state.consumer_count = 1;
+        assert!(pump_has_work(&state, &[]));
     }
 
     #[test]

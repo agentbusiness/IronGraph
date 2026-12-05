@@ -3000,6 +3000,8 @@ struct CanonicalCpuScenarioReport {
     operation_count: usize,
     passed: bool,
     failures: Vec<String>,
+    /// Wall time for the whole scenario: setup, every operation, and validation.
+    elapsed_micros: u64,
 }
 
 fn run_canonical_cpu_case(root: &Path, scenario: &ExpandedScenario) -> CanonicalCpuScenarioReport {
@@ -3009,6 +3011,7 @@ fn run_canonical_cpu_case(root: &Path, scenario: &ExpandedScenario) -> Canonical
         operation_count: 0,
         passed: false,
         failures: Vec::new(),
+        elapsed_micros: 0,
     };
     let fixture = (|| {
         let case = parse_case(scenario)?;
@@ -3115,7 +3118,10 @@ fn full_opencypher_tck_canonical_cpu_conformance() -> irongraph::Result<()> {
         if progress {
             eprintln!("TCK RUN {}: {identity}", reports.len() + 1);
         }
-        reports.push(run_canonical_cpu_case(&root, scenario));
+        let started = std::time::Instant::now();
+        let mut report = run_canonical_cpu_case(&root, scenario);
+        report.elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        reports.push(report);
     }
     let total = reports.len();
     assert!(total > 0, "TCK filter matched no scenarios");

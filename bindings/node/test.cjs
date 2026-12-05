@@ -56,7 +56,8 @@ async function remoteApiSmoke() {
     try {
       JSON.parse = function (text, ...args) {
         const source = String(text)
-        if (!conversionStarted && source.startsWith('[{"type":"vector"')) {
+        // A conversion chunk is one JSON array of rows.
+        if (!conversionStarted && source.startsWith('[[{"type":"vector"')) {
           conversionStarted = true
           setImmediate(() => { eventLoopRanDuringConversion = true })
         }

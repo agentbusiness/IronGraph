@@ -1,5 +1,6 @@
 import type { GraphNode } from '../types';
 import { isRecord, stringField } from './guards';
+import { formatTemporalPayload } from './temporal';
 
 const NODE_TITLE_KEYS = ['name', 'title', 'username', 'handle'] as const;
 
@@ -85,11 +86,12 @@ export function formatValue(value: unknown, maxLength = 600): string {
       return `⟨${shown.join(', ')}${value.value.length > shown.length ? ', …' : ''}⟩`;
     }
     if (kind === 'bytes') {
-      const bytes = typeof value.value === 'string' ? Math.floor(value.value.length * 0.75) : 0;
+      // The query API sends bytes as an array of octets.
+      const bytes = Array.isArray(value.value) ? value.value.length : 0;
       return `[${bytes.toLocaleString()} bytes]`;
     }
     if (kind === 'date' || kind === 'time' || kind === 'datetime' || kind === 'duration') {
-      return typeof value.value === 'string' ? value.value : '[invalid temporal value]';
+      return formatTemporalPayload(kind, value.value) ?? '[invalid temporal value]';
     }
   }
   try {

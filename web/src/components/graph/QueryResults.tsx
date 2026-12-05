@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useState } from 'react';
 import { pageLoader } from '../../lib/pageChunk';
 import type { QueryResult } from '../../types';
 import type { GraphViewState } from '../../lib/graphView';
@@ -41,7 +41,7 @@ const COLOUR_BY: { key: GraphViewState['colorBy']; label: string; note: string }
   { key: 'degree', label: 'Degree', note: 'How many edges each node has' },
 ];
 
-export function QueryResults({
+function QueryResultsView({
   result,
   running,
   mode,
@@ -173,3 +173,9 @@ export function QueryResults({
     </section>
   );
 }
+
+/**
+ * Memoized so typing in the editor, which lives in the same screen state, does not re-render a
+ * large result table or plot on every keystroke. Every prop is stable between keystrokes.
+ */
+export const QueryResults = memo(QueryResultsView);

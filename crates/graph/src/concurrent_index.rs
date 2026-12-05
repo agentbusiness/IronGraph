@@ -70,6 +70,7 @@ impl<K: Hash + Eq + Clone, V: Clone> ConcurrentMap<K, V> {
     {
         self.0.pin().contains_key(key)
     }
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -308,7 +309,7 @@ impl<'de> Deserialize<'de> for RelationshipScopeCell {
 
 /// Canonical membership lives in individual map entries, never copied posting bitmaps.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Postings<K: Hash + Eq + Clone>(ConcurrentMap<K, Arc<PostingRows>>);
+pub(crate) struct Postings<K: Hash + Eq + Clone>(ConcurrentMap<K, Arc<PostingRows>>);
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PostingRows {
     values: PostingValues,
@@ -316,15 +317,195 @@ struct PostingRows {
     writers: std::sync::atomic::AtomicUsize,
 }
 // Most equality keys (sids, paths, identifiers) own one row. A hash table per such key costs
-// several KiB before storing a single posting. Keep that row inline and allocate a shared
-// table only for genuinely multi-row keys. Readers never acquire the mutation mutex.
+// several KiB before storing a single posting. Keep that row inline and allocate compact
+// chunked rows only for genuinely multi-row keys. Readers never acquire the mutation mutex.
 #[derive(Debug, Default)]
 struct PostingValues {
     inline: std::sync::atomic::AtomicU64,
-    spill: std::sync::OnceLock<ConcurrentMap<u32, ()>>,
+    spill: std::sync::OnceLock<SpilledRows>,
     writer: std::sync::Mutex<()>,
 }
 const SPILLED: u64 = u64::MAX;
+
+/// Rows of one multi-row key, chunked by their high 16 bits like a roaring bitmap.
+///
+/// A chunk holds a small sorted array, replaced whole on change, until it exceeds
+/// `ARRAY_CHUNK_ROWS`; then it becomes a 65,536-bit bitmap updated in place with atomic bit
+/// operations. The chunk directory changes only when a chunk is created, promoted, or emptied.
+/// Writers are serialized by the posting's writer mutex; readers load without locking and may
+/// observe a write in progress, never a malformed set.
+#[derive(Debug, Default)]
+struct SpilledRows {
+    chunks: ArcSwap<Vec<Arc<RowChunk>>>,
+    len: std::sync::atomic::AtomicUsize,
+}
+
+/// About 1 KiB as an array; a denser chunk is cheaper as an 8 KiB bitmap.
+const ARRAY_CHUNK_ROWS: usize = 256;
+const BITMAP_WORDS: usize = 1 << 10;
+
+#[derive(Debug)]
+enum RowChunk {
+    Array {
+        high: u16,
+        rows: ArcSwap<Vec<u16>>,
+    },
+    Bitmap {
+        high: u16,
+        words: Box<[std::sync::atomic::AtomicU64]>,
+    },
+}
+
+impl RowChunk {
+    fn high(&self) -> u16 {
+        match self {
+            Self::Array { high, .. } | Self::Bitmap { high, .. } => *high,
+        }
+    }
+    fn bitmap(high: u16, lows: impl IntoIterator<Item = u16>) -> Self {
+        let words = (0..BITMAP_WORDS)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect::<Box<[_]>>();
+        for low in lows {
+            words[usize::from(low >> 6)]
+                .fetch_or(1 << (low & 63), std::sync::atomic::Ordering::Relaxed);
+        }
+        Self::Bitmap { high, words }
+    }
+    /// Visits rows in ascending order.
+    fn for_each(&self, mut visit: impl FnMut(u32) -> bool) -> bool {
+        match self {
+            Self::Array { high, rows } => {
+                let base = u32::from(*high) << 16;
+                rows.load().iter().all(|low| visit(base | u32::from(*low)))
+            }
+            Self::Bitmap { high, words } => {
+                let base = u32::from(*high) << 16;
+                for (index, word) in words.iter().enumerate() {
+                    let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        if !visit(base | ((index as u32) << 6) | bit) {
+                            return false;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+impl SpilledRows {
+    fn chunk(chunks: &[Arc<RowChunk>], high: u16) -> Result<usize, usize> {
+        chunks.binary_search_by_key(&high, |chunk| chunk.high())
+    }
+    /// Writer only. Returns whether the row was absent.
+    fn insert(&self, row: u32) -> bool {
+        use std::sync::atomic::Ordering;
+        let (high, low) = ((row >> 16) as u16, row as u16);
+        let chunks = self.chunks.load();
+        let inserted = match Self::chunk(&chunks, high) {
+            Err(position) => {
+                let mut next = Vec::with_capacity(chunks.len() + 1);
+                next.extend(chunks.iter().cloned());
+                next.insert(
+                    position,
+                    Arc::new(RowChunk::Array {
+                        high,
+                        rows: ArcSwap::from_pointee(vec![low]),
+                    }),
+                );
+                self.chunks.store(Arc::new(next));
+                true
+            }
+            Ok(position) => match &*chunks[position] {
+                RowChunk::Bitmap { words, .. } => {
+                    let bit = 1 << (low & 63);
+                    words[usize::from(low >> 6)].fetch_or(bit, Ordering::Release) & bit == 0
+                }
+                RowChunk::Array { rows, .. } => {
+                    let current = rows.load();
+                    match current.binary_search(&low) {
+                        Ok(_) => false,
+                        Err(at) if current.len() < ARRAY_CHUNK_ROWS => {
+                            let mut next = Vec::with_capacity(current.len() + 1);
+                            next.extend_from_slice(&current[..at]);
+                            next.push(low);
+                            next.extend_from_slice(&current[at..]);
+                            rows.store(Arc::new(next));
+                            true
+                        }
+                        Err(_) => {
+                            let promoted = RowChunk::bitmap(
+                                high,
+                                current.iter().copied().chain(std::iter::once(low)),
+                            );
+                            let mut next = (**chunks).clone();
+                            next[position] = Arc::new(promoted);
+                            self.chunks.store(Arc::new(next));
+                            true
+                        }
+                    }
+                }
+            },
+        };
+        if inserted {
+            self.len.fetch_add(1, Ordering::Release);
+        }
+        inserted
+    }
+    /// Writer only. Returns whether the row was present.
+    fn remove(&self, row: u32) -> bool {
+        use std::sync::atomic::Ordering;
+        let (high, low) = ((row >> 16) as u16, row as u16);
+        let chunks = self.chunks.load();
+        let Ok(position) = Self::chunk(&chunks, high) else {
+            return false;
+        };
+        let removed = match &*chunks[position] {
+            RowChunk::Bitmap { words, .. } => {
+                let bit = 1 << (low & 63);
+                words[usize::from(low >> 6)].fetch_and(!bit, Ordering::Release) & bit != 0
+            }
+            RowChunk::Array { rows, .. } => {
+                let current = rows.load();
+                match current.binary_search(&low) {
+                    Err(_) => false,
+                    Ok(_) if current.len() == 1 => {
+                        let mut next = (**chunks).clone();
+                        next.remove(position);
+                        self.chunks.store(Arc::new(next));
+                        true
+                    }
+                    Ok(at) => {
+                        let mut next = current.to_vec();
+                        next.remove(at);
+                        rows.store(Arc::new(next));
+                        true
+                    }
+                }
+            }
+        };
+        if removed {
+            self.len.fetch_sub(1, Ordering::Release);
+        }
+        removed
+    }
+    fn len(&self) -> usize {
+        self.len.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Visits rows in ascending order until `visit` returns false.
+    fn for_each(&self, mut visit: impl FnMut(u32) -> bool) {
+        for chunk in self.chunks.load().iter() {
+            if !chunk.for_each(&mut visit) {
+                return;
+            }
+        }
+    }
+}
+
 impl PostingValues {
     fn insert(&self, row: u32, (): ()) {
         use std::sync::atomic::Ordering;
@@ -332,15 +513,14 @@ impl PostingValues {
         let value = u64::from(row) + 1;
         match current {
             0 => self.inline.store(value, Ordering::Release),
-            SPILLED => self
-                .spill
-                .get_or_init(ConcurrentMap::default)
-                .insert(row, ()),
+            SPILLED => {
+                self.spill.get_or_init(SpilledRows::default).insert(row);
+            }
             current if current == value => {}
             current => {
-                let spill = self.spill.get_or_init(ConcurrentMap::default);
-                spill.insert((current - 1) as u32, ());
-                spill.insert(row, ());
+                let spill = self.spill.get_or_init(SpilledRows::default);
+                spill.insert((current - 1) as u32);
+                spill.insert(row);
                 self.inline.store(SPILLED, Ordering::Release);
             }
         }
@@ -350,7 +530,7 @@ impl PostingValues {
         match self.inline.load(Ordering::Acquire) {
             SPILLED => {
                 if let Some(spill) = self.spill.get() {
-                    spill.remove(row);
+                    spill.remove(*row);
                 }
             }
             value if value == u64::from(*row) + 1 => self.inline.store(0, Ordering::Release),
@@ -360,34 +540,47 @@ impl PostingValues {
     fn len(&self) -> usize {
         match self.inline.load(std::sync::atomic::Ordering::Acquire) {
             0 => 0,
-            SPILLED => self.spill.get().map_or(0, ConcurrentMap::len),
+            SPILLED => self.spill.get().map_or(0, SpilledRows::len),
             _ => 1,
         }
     }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Up to `limit` rows, smallest first.
     fn bounded(&self, limit: usize) -> Vec<u32> {
         if limit == 0 {
             return Vec::new();
         }
         match self.inline.load(std::sync::atomic::Ordering::Acquire) {
             0 => Vec::new(),
-            SPILLED => self.spill.get().map_or_else(Vec::new, |spill| {
-                spill.0.pin().keys().take(limit).copied().collect()
-            }),
+            SPILLED => {
+                let mut rows = Vec::new();
+                if let Some(spill) = self.spill.get() {
+                    spill.for_each(|row| {
+                        rows.push(row);
+                        rows.len() < limit
+                    });
+                }
+                rows
+            }
             value => vec![(value - 1) as u32],
         }
     }
     fn rows(&self) -> roaring::RoaringBitmap {
         match self.inline.load(std::sync::atomic::Ordering::Acquire) {
             0 => roaring::RoaringBitmap::new(),
-            SPILLED => self
-                .spill
-                .get()
-                .map_or_else(roaring::RoaringBitmap::new, |spill| {
-                    spill.0.pin().keys().copied().collect()
-                }),
+            SPILLED => {
+                let mut rows = roaring::RoaringBitmap::new();
+                if let Some(spill) = self.spill.get() {
+                    // Ascending order lets the bitmap append instead of searching.
+                    spill.for_each(|row| {
+                        let _ = rows.try_push(row);
+                        true
+                    });
+                }
+                rows
+            }
             value => std::iter::once((value - 1) as u32).collect(),
         }
     }
@@ -398,11 +591,12 @@ impl Serialize for PostingValues {
         // Preserve the original map wire shape, including old checkpoints and postcard data.
         match self.inline.load(std::sync::atomic::Ordering::Acquire) {
             SPILLED => {
-                if let Some(spill) = self.spill.get() {
-                    spill.serialize(serializer)
-                } else {
-                    serializer.serialize_map(Some(0))?.end()
+                let rows = self.rows();
+                let mut map = serializer.serialize_map(Some(rows.len() as usize))?;
+                for row in &rows {
+                    map.serialize_entry(&row, &())?;
                 }
+                map.end()
             }
             value => {
                 let mut map = serializer.serialize_map(Some(usize::from(value != 0)))?;
@@ -567,6 +761,64 @@ mod posting_tests {
             assert_eq!(recovered.values.rows(), rows.values.rows());
         }
         Ok(())
+    }
+
+    #[test]
+    fn chunked_postings_match_a_sorted_set_through_promotion_and_removal() {
+        let postings = Postings::default();
+        let mut expected = std::collections::BTreeSet::new();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for step in 0..60_000_u32 {
+            // Dense rows in chunk 0 force promotion; sparse rows spread over many chunks.
+            let row = if next(3) == 0 {
+                next(1 << 20) as u32
+            } else {
+                next(2_000) as u32
+            };
+            if next(4) == 0 {
+                postings.remove(&7, row);
+                expected.remove(&row);
+            } else {
+                postings.insert(7, row);
+                expected.insert(row);
+            }
+            if step % 4_999 == 0 || step == 59_999 {
+                let rows = postings.rows(&7).unwrap_or_default();
+                assert_eq!(
+                    rows.iter().collect::<Vec<_>>(),
+                    expected.iter().copied().collect::<Vec<_>>()
+                );
+                assert_eq!(postings.count(&7), expected.len() as u64);
+                assert_eq!(
+                    postings.bounded(&7, 10),
+                    expected.iter().copied().take(10).collect::<Vec<_>>()
+                );
+            }
+        }
+        let rows = postings.0.get(&7).unwrap();
+        let chunks = rows.values.spill.get().unwrap().chunks.load();
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| matches!(&**chunk, RowChunk::Bitmap { high: 0, .. })),
+            "a dense chunk is stored as a bitmap"
+        );
+        assert!(
+            chunks
+                .windows(2)
+                .all(|pair| pair[0].high() < pair[1].high())
+        );
+        for row in expected.clone() {
+            postings.remove(&7, row);
+        }
+        assert!(postings.rows(&7).is_none());
+        assert!(!postings.0.contains_key(&7));
     }
 
     #[test]

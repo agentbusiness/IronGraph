@@ -160,6 +160,11 @@ impl TransactionAdmissionRegistry {
         })
     }
 
+    /// Whether retained transaction bytes are admission-limited, and therefore worth measuring.
+    const fn is_limited(&self) -> bool {
+        self.max_encoded_bytes.is_some()
+    }
+
     const fn maximum_encoded_bytes(&self) -> usize {
         match self.max_encoded_bytes {
             Some(bytes) => bytes,
@@ -587,6 +592,9 @@ struct OrderedMutationReservation {
     payload_digest: [u8; 32],
     request_id: Option<Uuid>,
     commit_time_millis: i64,
+    /// The mutation as decoded and resolved during validation, taken by apply so the payload is
+    /// decoded once per write rather than twice.
+    decoded: Option<DatabaseMutation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1000,9 +1008,9 @@ impl Database {
         }
         let load_database = Arc::downgrade(&self.0);
         let publish_database = Arc::downgrade(&self.0);
-        let published_owner = Arc::new(Mutex::new(None));
+        let published_owner = Arc::new(Mutex::new(Vec::new()));
         let completed_owner = Arc::clone(&published_owner);
-        let failed_owner = Arc::new(Mutex::new(None));
+        let failed_owner = Arc::new(Mutex::new(Vec::new()));
         let cursor_failure = Arc::clone(&failed_owner);
         let queue = DurableEmbeddingWorker::start(
             self.committed_embedding_owners(completed_owner, cursor_failure),
@@ -1026,9 +1034,20 @@ impl Database {
                     }) {
                         return Ok(None);
                     }
-                    if revision.is_some_and(|revision| revision != job.revision) {
-                        return Ok(None);
-                    }
+                    // A write may advance the owner's revision without making it semantically
+                    // dirty (a metadata-only property, say), so no newer pending record exists.
+                    // Dropping this record would leave the owner without a vector; embed it at
+                    // its current revision instead. If a newer pending record does exist, the
+                    // current-vector checks below make that later pass a no-op.
+                    let scheduled = job;
+                    let job = match revision {
+                        Some(current) if current > job.revision => EmbeddingJob {
+                            revision: current,
+                            ..job
+                        },
+                        Some(current) if current < job.revision => return Ok(None),
+                        _ => job,
+                    };
                     let encoder = database.text_embedding()?;
                     let property = match job.owner.kind {
                         crate::types::EntityKind::Node => crate::graph::SEMANTIC_NODE_PROPERTY,
@@ -1120,6 +1139,7 @@ impl Database {
                         encoder,
                         chunks,
                         is_current: Some(is_current),
+                        job: (job.revision != scheduled.revision).then_some(job),
                     }))
                 }),
                 publish: Arc::new(move |job, vectors, cancellation| {
@@ -1179,7 +1199,7 @@ impl Database {
                         None,
                     ) {
                         Ok(_) => {
-                            *published_owner.lock() = Some((job.owner, job.revision));
+                            published_owner.lock().push((job.owner, job.revision));
                             Ok(true)
                         }
                         Err(error) if error.code == ErrorCode::TransactionConflict => Ok(false),
@@ -1187,7 +1207,7 @@ impl Database {
                     }
                 }),
                 failed: Arc::new(move |job, error| {
-                    *failed_owner.lock() = Some((job.owner, job.revision));
+                    failed_owner.lock().push((job.owner, job.revision));
                     tracing::error!(project = %job.owner.project, owner = job.owner.entity_id, code = ?error.code, message = %error.message, "asynchronous embedding failed");
                 }),
             },
@@ -1472,128 +1492,56 @@ impl Database {
 
     fn committed_embedding_owners(
         &self,
-        published_owner: Arc<Mutex<Option<(super::embedding_jobs::EmbeddingOwner, u64)>>>,
-        failed_owner: Arc<Mutex<Option<(super::embedding_jobs::EmbeddingOwner, u64)>>>,
-    ) -> Arc<super::embedding_jobs::NextCommittedOwner> {
-        use super::embedding_jobs::EmbeddingSeed;
-        let projects = self
+        published_owners: Arc<Mutex<Vec<(super::embedding_jobs::EmbeddingOwner, u64)>>>,
+        failed_owners: Arc<Mutex<Vec<(super::embedding_jobs::EmbeddingOwner, u64)>>>,
+    ) -> Arc<super::embedding_jobs::NextCommittedOwners> {
+        let startup_projects = self
             .0
             .reader_projects
             .pin()
             .iter()
             .map(|(id, _)| *id)
-            .collect::<Vec<_>>()
-            .into_iter();
-        let initializer = self.embedding_seed_initializer();
-        let initializer_database = Arc::downgrade(&self.0);
-        let records = self.0.records.clone();
-        // Only a project cursor, one owner, and its revision are retained. Source text stays
-        // on the canonical graph; inference backlog is current metadata in the redb file.
-        let startup_projects = projects.clone();
-        let state = Mutex::new((
-            projects,
-            None::<EmbeddingSeed>,
-            None::<(Vec<u8>, Vec<u8>)>,
-            false,
-            None::<Vec<u8>>,
-            false,           // a failed owner in the current cold seed
-            None::<Vec<u8>>, // last seed marker visited in this pass
-            false,           // retry the startup cold-recovery pass after an owner failure
-        ));
-        Arc::new(move |cancellation| {
-            let mut state = state.lock();
-            let failed = failed_owner.lock().take();
-            if failed.is_some() && state.1.is_some() {
-                state.5 = true;
-                if state.2.is_none() {
-                    state.7 = true;
+            .collect::<Vec<_>>();
+        let cursor = Mutex::new(EmbeddingCursor {
+            records: self.0.records.clone(),
+            initializer: self.embedding_seed_initializer(),
+            database: Arc::downgrade(&self.0),
+            startup: startup_projects.clone().into_iter(),
+            startup_projects,
+            startup_done: false,
+            seed: None,
+            seed_marker: None,
+            settling_markers: Vec::new(),
+            failed_markers: std::collections::BTreeSet::new(),
+            in_flight: Vec::new(),
+            marker_position: None,
+            pending_position: None,
+            retry_startup: false,
+        });
+        Arc::new(move |cancellation, maximum| {
+            let mut cursor = cursor.lock();
+            let published = std::mem::take(&mut *published_owners.lock());
+            let failed = std::mem::take(&mut *failed_owners.lock());
+            cursor.settle(&published, &failed)?;
+            let mut batch = Vec::new();
+            while batch.len() < maximum.max(1) {
+                match cursor.next_owner(cancellation, batch.is_empty()) {
+                    Ok(Some((job, origin))) => {
+                        cursor.in_flight.push((job, origin));
+                        batch.push(job);
+                    }
+                    Ok(None) => break,
+                    // Every failure point leaves the cursor where it was, so the error recurs on
+                    // the next call. Hand out what was gathered first: those owners' records are
+                    // already in flight and must be processed before they settle.
+                    Err(_) if !batch.is_empty() => break,
+                    Err(error) => return Err(error),
                 }
             }
-            loop {
-                if cancellation.is_cancelled() {
-                    return Ok(None);
-                }
-                if let Some(seed) = &mut state.1 {
-                    if let Some(job) = seed.next() {
-                        return job.map(Some);
-                    }
-                    state.1 = None;
-                    // A startup pass has no active durable seed marker. Its retry is tracked
-                    // separately; do not carry its failure into another project's marker.
-                    if state.2.is_none() {
-                        state.5 = false;
-                    }
-                }
-                if let Some((key, value)) = state.2.take() {
-                    let retry = if key.starts_with(persistence::EMBEDDING_PENDING) {
-                        let job = persistence::decode_pending(&key, &value)?;
-                        failed == Some((job.owner, job.revision))
-                    } else {
-                        state.5
-                    };
-                    let completed_with_vectors = if key.starts_with(persistence::EMBEDDING_PENDING)
-                    {
-                        let job = persistence::decode_pending(&key, &value)?;
-                        *published_owner.lock() == Some((job.owner, job.revision))
-                    } else {
-                        false
-                    };
-                    if !completed_with_vectors && !retry {
-                        records.remove_if_value(&key, &value)?;
-                    }
-                    state.5 = false;
-                }
-                if !state.3 {
-                    if let Some(project) = state.0.next() {
-                        match initializer(project, cancellation) {
-                            Ok(seed) => state.1 = seed,
-                            Err(error) if error.code == ErrorCode::ProjectNotFound => {}
-                            Err(error) => return Err(error),
-                        }
-                        continue;
-                    }
-                    state.3 = true;
-                }
-                if let Some((key, value)) = records.next_after(b"s/", state.6.as_deref())? {
-                    let id = Uuid::from_slice(&key[2..])
-                        .map_err(|e| Error::invalid_data(e.to_string()))?;
-                    match initializer(ProjectId(id), cancellation) {
-                        Ok(seed) => state.1 = seed,
-                        Err(error) if error.code == ErrorCode::ProjectNotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                    state.6 = Some(key.clone());
-                    state.2 = Some((key, value));
-                    continue;
-                }
-                let Some((key, value)) =
-                    records.next_after(persistence::EMBEDDING_PENDING, state.4.as_deref())?
-                else {
-                    state.4 = None;
-                    state.6 = None;
-                    if state.7 {
-                        state.0 = startup_projects.clone();
-                        state.3 = false;
-                        state.7 = false;
-                    }
-                    return Ok(None);
-                };
-                let mut job = persistence::decode_pending(&key, &value)?;
-                if job.owner.kind == crate::types::EntityKind::Relationship {
-                    let Some(inner) = initializer_database.upgrade() else {
-                        return Ok(None);
-                    };
-                    if let Ok((project, _)) =
-                        Database(inner).capture_canonical_project(job.owner.project)
-                    {
-                        job.relationship_scope_revision =
-                            Some(project.indexes.relationship_semantic_revision());
-                    }
-                }
-                state.4 = Some(key.clone());
-                state.2 = Some((key, value));
-                return Ok(Some(job));
+            if cursor.in_flight.is_empty() {
+                cursor.finalize_markers()?;
             }
+            Ok(batch)
         })
     }
 
@@ -1681,9 +1629,15 @@ impl Database {
                         continue;
                     }
                     let (revision, _) = embedding_owner_dependencies(&live, owner);
+                    let revision = revision.unwrap_or(1).max(1);
+                    // A restart visits every owner; most already carry current vectors. Skipping
+                    // them here avoids a load and publish round trip per owner.
+                    if embedding_owner_is_current(&live, owner, revision) {
+                        continue;
+                    }
                     return Some(Ok(super::embedding_jobs::EmbeddingJob {
                         owner,
-                        revision: revision.unwrap_or(1).max(1),
+                        revision,
                         relationship_scope_revision: (owner.kind
                             == crate::types::EntityKind::Relationship)
                             .then(|| live.indexes.relationship_semantic_revision()),
@@ -1953,6 +1907,9 @@ impl Database {
         self.ensure_apply_healthy()?;
         let payload =
             encode_database_mutation_bounded(&mutation, self.0.admission.maximum_encoded_bytes())?;
+        // The encoded payload is all the write path needs; free the decoded form now instead of
+        // holding both for the whole ordered write.
+        drop(mutation);
         let _permit = self.0.admission.try_admit_until(
             connection_id,
             class,
@@ -2039,13 +1996,25 @@ impl Database {
             ));
         }
         let query = parse(source)?;
-        let Some(name) = query.project else {
+        self.resolve_selected_project(None, query.project.as_deref())
+    }
+
+    /// Resolves the project of an already parsed statement, so a request is parsed only once.
+    fn resolve_selected_project(
+        &self,
+        requested: Option<ProjectId>,
+        selected: Option<&str>,
+    ) -> Result<ProjectId> {
+        if requested.is_some() {
+            return self.resolve_project(requested, "");
+        }
+        let Some(name) = selected else {
             return Err(Error::new(
                 ErrorCode::ProjectNotFound,
                 "query does not select a project",
             ));
         };
-        self.resolve_project_name(&name)
+        self.resolve_project_name(name)
     }
 
     pub(super) fn resolve_project_name(&self, name: &str) -> Result<ProjectId> {
@@ -2168,13 +2137,42 @@ impl Database {
         Ok(())
     }
 
+    /// The query-protocol entry point: one autocommit request with settled result statistics.
+    pub(super) fn execute_with_statistics(
+        &self,
+        request: QueryRequest,
+        parsed: Option<crate::cypher::Query>,
+        emit: &mut dyn FnMut(QueryStreamEvent) -> Result<()>,
+    ) -> Result<()> {
+        let mut statistics = QueryResultStatistics::new();
+        self.execute_autocommit_parsed(request, parsed, &mut |mut event| {
+            statistics.observe(&event)?;
+            statistics.settle(&mut event);
+            emit(event)
+        })
+    }
+
     pub(super) fn execute_autocommit(
         &self,
+        request: QueryRequest,
+        emit: &mut dyn FnMut(QueryStreamEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.execute_autocommit_parsed(request, None, emit)
+    }
+
+    /// Runs one autocommit request. A caller that already parsed `request.query`, such as the
+    /// remote authorization scope, passes that parse so the statement is not lexed again.
+    pub(super) fn execute_autocommit_parsed(
+        &self,
         mut request: QueryRequest,
+        parsed: Option<crate::cypher::Query>,
         emit: &mut dyn FnMut(QueryStreamEvent) -> Result<()>,
     ) -> Result<()> {
         request.validate()?;
-        let parsed = parse(&request.query)?;
+        let parsed = match parsed {
+            Some(parsed) => parsed,
+            None => parse(&request.query)?,
+        };
         let writes = statement_writes(&parsed.statement);
         if writes && request.deadline.is_none() && !self.0.request_timeout.is_zero() {
             request.deadline = Instant::now().checked_add(self.0.request_timeout);
@@ -2231,7 +2229,8 @@ impl Database {
                 return self.import_example_dataset(&request, name, emit);
             }
             Statement::ShowIndexes => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.show_indexes(
                     request.request_id,
                     project,
@@ -2241,7 +2240,8 @@ impl Database {
                 );
             }
             Statement::ShowConstraints => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.show_constraints(
                     request.request_id,
                     project,
@@ -2251,19 +2251,23 @@ impl Database {
                 );
             }
             Statement::ShowTopics => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.show_topics(request.request_id, project, emit);
             }
             Statement::ShowQueues => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.show_queues(request.request_id, project, emit);
             }
             Statement::ShowExchanges => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.show_exchanges(request.request_id, project, emit);
             }
             Statement::ShowConsumerLag => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.show_consumer_lag(request.request_id, project, emit);
             }
             Statement::CreateProject {
@@ -2287,7 +2291,8 @@ impl Database {
                 partitions,
                 retention_days,
             } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::CreateTopic {
@@ -2303,7 +2308,8 @@ impl Database {
                 name,
                 retention_days,
             } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::SetTopicRetention {
@@ -2315,7 +2321,8 @@ impl Database {
                 );
             }
             Statement::DropTopic { name } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::DeleteTopic {
@@ -2326,7 +2333,8 @@ impl Database {
                 );
             }
             Statement::ClearTopic { name } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::ClearTopic {
@@ -2341,7 +2349,8 @@ impl Database {
                 stream,
                 retention_days,
             } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::CreateQueue {
@@ -2367,7 +2376,8 @@ impl Database {
                 name,
                 retention_days,
             } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::SetQueueRetention {
@@ -2379,7 +2389,8 @@ impl Database {
                 );
             }
             Statement::DropQueue { name } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::DeleteQueue {
@@ -2392,7 +2403,8 @@ impl Database {
                 );
             }
             Statement::PurgeQueue { name } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::PurgeQueue {
@@ -2403,7 +2415,8 @@ impl Database {
                 );
             }
             Statement::CreateExchange { name, kind } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 let kind = match kind.to_ascii_lowercase().as_str() {
                     "direct" => AmqpExchangeKind::Direct,
                     "fanout" => AmqpExchangeKind::Fanout,
@@ -2427,7 +2440,8 @@ impl Database {
                 );
             }
             Statement::DropExchange { name } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::DeleteExchange {
@@ -2443,7 +2457,8 @@ impl Database {
                 exchange,
                 routing_key,
             } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::BindQueue {
@@ -2460,7 +2475,8 @@ impl Database {
                 exchange,
                 routing_key,
             } => {
-                let project = self.resolve_project(request.project_id, &request.query)?;
+                let project =
+                    self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
                 return self.execute_broker_admin(
                     &request,
                     BrokerCommand::UnbindQueue {
@@ -2474,7 +2490,8 @@ impl Database {
             }
             _ => {}
         }
-        let project = self.resolve_project(request.project_id, &request.query)?;
+        let project =
+            self.resolve_selected_project(request.project_id, parsed.project.as_deref())?;
         let (snapshot, captured_bookmark) = self.capture_canonical_project(project)?;
         let text_embedding = self.0.text_embedding.read().clone();
         let capabilities = full_capabilities();
@@ -3356,22 +3373,16 @@ impl MutationStateBackend for Database {
     }
 
     async fn validate_command(&self, command: &WriteCommand) -> Result<()> {
+        if crate::engine::on_writer_thread() {
+            return inline_write_work("validate_command", || {
+                self.validate_command_blocking(command)
+            });
+        }
         let database = self.clone();
         let owned_command = command.clone();
         tokio::task::spawn_blocking(move || {
             let command = &owned_command;
-            database.ensure_apply_healthy()?;
-            let _apply = database.0.apply.lock();
-            let current = database.0.state.read();
-            let position = Bookmark {
-                term: current.applied.term.max(1),
-                index: current
-                    .applied
-                    .index
-                    .checked_add(1)
-                    .ok_or_else(|| Error::internal("local write index exhausted"))?,
-            };
-            validate_resolved_database_command(&current, command, position).map(|_| ())
+            database.validate_command_blocking(command)
         })
         .await
         .map_err(|error| Error::internal(format!("validate_command worker failed: {error}")))?
@@ -3382,43 +3393,16 @@ impl MutationStateBackend for Database {
         command: &WriteCommand,
         position: Bookmark,
     ) -> Result<CommandReservation> {
+        if crate::engine::on_writer_thread() {
+            return inline_write_work("reserve_command", || {
+                self.reserve_command_blocking(command, position)
+            });
+        }
         let database = self.clone();
         let owned_command = command.clone();
         tokio::task::spawn_blocking(move || {
             let command = &owned_command;
-            database.ensure_apply_healthy()?;
-            let _apply = database.0.apply.lock();
-            let current = database.0.state.read();
-            let mut ordered = database.0.ordered_overlay.lock();
-            if ordered.reservations.contains_key(&position.index) {
-                return Err(Error::new(
-                    ErrorCode::CorruptStorage,
-                    "local write position already has an ordered command reservation",
-                ));
-            }
-
-            if !ordered.reservations.is_empty() {
-                return Err(Error::retryable(
-                    ErrorCode::WriteAdmissionFull,
-                    "an ordered mutation is still awaiting local application",
-                    Some(1),
-                ));
-            }
-            validate_resolved_database_command(&current, command, position)?;
-            let reservation = CommandReservation::owned_serialized(position)?;
-            let token = reservation
-                .token()
-                .ok_or_else(|| Error::internal("owned database reservation has no token"))?;
-            ordered.reservations.insert(
-                position.index,
-                OrderedMutationReservation {
-                    token,
-                    payload_digest: *blake3::hash(&command.payload).as_bytes(),
-                    request_id: command.request_id,
-                    commit_time_millis: command.commit_time_millis,
-                },
-            );
-            Ok(reservation)
+            database.reserve_command_blocking(command, position)
         })
         .await
         .map_err(|error| Error::internal(format!("reserve_command worker failed: {error}")))?
@@ -3429,26 +3413,15 @@ impl MutationStateBackend for Database {
         reservation: CommandReservation,
         outcome: CommandReservationOutcome,
     ) -> Result<()> {
+        if crate::engine::on_writer_thread() {
+            return inline_write_work("complete_command_reservation", || {
+                self.complete_command_reservation_blocking(reservation, outcome)
+            });
+        }
         let database = self.clone();
 
         tokio::task::spawn_blocking(move || {
-            let Some(token) = reservation.token() else {
-                return Ok(());
-            };
-            let _apply = database.0.apply.lock();
-            let mut ordered = database.0.ordered_overlay.lock();
-            let Some(record) = ordered.reservations.get(&reservation.position().index) else {
-                return Ok(());
-            };
-            if record.token != token {
-                return Ok(());
-            }
-            if outcome == CommandReservationOutcome::Rejected && reservation.may_pipeline() {
-                ordered.reservations.clear();
-            } else {
-                ordered.reservations.remove(&reservation.position().index);
-            }
-            Ok(())
+            database.complete_command_reservation_blocking(reservation, outcome)
         })
         .await
         .map_err(|error| {
@@ -3463,275 +3436,19 @@ impl MutationStateBackend for Database {
     }
 
     async fn apply_mutation(&self, entry: &MutationEntry) -> Result<MutationApplyResult> {
+        if crate::engine::on_writer_thread() {
+            return inline_write_work("apply_mutation", || self.apply_mutation_blocking(entry))
+                .inspect_err(|error| {
+                    if error.message.ends_with("worker panicked") {
+                        self.0.fatal_apply.store(true, Ordering::Release);
+                    }
+                });
+        }
         let database = self.clone();
         let owned_entry = entry.clone();
         tokio::task::spawn_blocking(move || {
             let entry = &owned_entry;
-            database.ensure_apply_healthy()?;
-            entry.verify()?;
-            let mut mutation = decode_database_mutation(entry.payload())?;
-            resolve_sequencer_values(&mut mutation, entry.commit_time_millis())?;
-            let intent_digest = entry
-                .request_id()
-                .map(|_| request_intent_digest(&mutation))
-                .transpose()?
-                .unwrap_or([0; 32]);
-            let broker_may_retire_segments = matches!(
-                &mutation,
-                DatabaseMutation::DropProject { .. }
-                    | DatabaseMutation::Broker {
-                        command: BrokerCommand::DeleteTopic { .. }
-                            | BrokerCommand::DeleteQueue { .. }
-                            | BrokerCommand::ClearTopic { .. }
-                            | BrokerCommand::Retain { .. }
-                            | BrokerCommand::UnregisterConsumer { .. }
-                            | BrokerCommand::ReleaseConnection { .. }
-                    }
-            );
-            let is_broker_mutation = matches!(&mutation, DatabaseMutation::Broker { .. });
-            let commit_time_nanos = millis_to_nanos(entry.commit_time_millis())?;
-            validate_database_entry(entry, &mutation)?;
-            let _apply = database.0.apply.lock();
-            let mut state = database.0.state.write();
-
-            let previous_project_name = match &mutation {
-                DatabaseMutation::RenameProject { id, .. } => state
-                    .projects
-                    .get(id)
-                    .map(|project| normalize_name(&project.display_name.get())),
-                _ => None,
-            };
-            let affected_project = match &mutation {
-                DatabaseMutation::CreateProject { id, .. }
-                | DatabaseMutation::RenameProject { id, .. }
-                | DatabaseMutation::DropProject { id, .. } => Some(*id),
-                _ => None,
-            };
-            if entry.index() < state.applied.index {
-                let response = match entry.request_id().and_then(|request| {
-                    state
-                        .request_results
-                        .get(&request)
-                        .map(|record| record.response.clone())
-                }) {
-                    Some(response) => response,
-                    None => {
-                        encode_database_value(&Option::<BrokerReply>::None, "empty apply response")?
-                    }
-                };
-                return Ok(MutationApplyResult {
-                    response,
-                    duplicate: true,
-                    persistence: None,
-                });
-            }
-            if entry.index() == state.applied.index {
-                if state.last_payload_checksum != Some(entry.checksum()) {
-                    database.0.fatal_apply.store(true, Ordering::Release);
-                    return Err(Error::new(
-                        ErrorCode::CorruptStorage,
-                        "database mutation differs at an applied local write index",
-                    ));
-                }
-                return Ok(MutationApplyResult {
-                    response: state.last_response.clone(),
-                    duplicate: true,
-                    persistence: None,
-                });
-            }
-            if entry.index() != state.applied.index.saturating_add(1) {
-                database.0.fatal_apply.store(true, Ordering::Release);
-                return Err(Error::new(
-                    ErrorCode::CorruptStorage,
-                    "database mutation apply has a local write-index gap",
-                ));
-            }
-            if let Some(request_id) = entry.request_id()
-                && let Some(record) = state.request_results.get(&request_id)
-            {
-                if record.intent_digest != intent_digest {
-                    database.0.fatal_apply.store(true, Ordering::Release);
-                    return Err(Error::new(
-                        ErrorCode::CorruptStorage,
-                        "committed request ID refers to a different mutation intent",
-                    ));
-                }
-                let response = record.response.clone();
-                state.applied = entry.bookmark();
-                database.0.reader_bookmark.store(Arc::new(entry.bookmark()));
-                state.last_payload_checksum = Some(entry.checksum());
-                state.last_response = response.clone();
-                let mut removed_requests = Vec::new();
-                if let Err(error) =
-                    prune_request_results_captured(&mut state, &mut removed_requests)
-                {
-                    database.0.fatal_apply.store(true, Ordering::Release);
-                    return Err(error);
-                }
-                let capture = persistence::prepare(
-                    &state,
-                    &DatabaseMutation::Security {
-                        command: SecurityCommand::CleanupExpired,
-                    },
-                )?;
-                let batch =
-                    persistence::finish(&state, capture, Vec::new(), None, &removed_requests)?;
-                return Ok(MutationApplyResult {
-                    response,
-                    duplicate: true,
-                    persistence: Some(batch),
-                });
-            }
-
-            let broker_publish_cursor = matches!(
-                &mutation,
-                DatabaseMutation::Broker {
-                    command: BrokerCommand::PublishKafkaBatch { .. }
-                        | BrokerCommand::PublishAmqp { .. }
-                        | BrokerCommand::PublishAmqpBatch { .. }
-                        | BrokerCommand::PublishAmqpUniformBatch { .. }
-                }
-            )
-            .then(|| state.broker.message_cursor());
-            let mut committed_broker_segment = None;
-            let mut retired_broker_segments = Vec::new();
-            // Admission already checked the exact predecessor while excluding other writers.
-            // Replaying persisted entries has no live reservation and needs its own preflight.
-            let reserved = {
-                let ordered = database.0.ordered_overlay.lock();
-                if let Some(reservation) = ordered.reservations.get(&entry.index()) {
-                    if reservation.payload_digest != *blake3::hash(entry.payload()).as_bytes()
-                        || reservation.request_id != entry.request_id()
-                        || reservation.commit_time_millis != entry.commit_time_millis()
-                    {
-                        return Err(Error::new(
-                            ErrorCode::CorruptStorage,
-                            "committed write differs from its validated reservation",
-                        ));
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
-            if !reserved {
-                validate_sequencer_mutation(
-                    &state,
-                    &mutation,
-                    entry.bookmark(),
-                    commit_time_nanos,
-                )?;
-            }
-            let result =
-                (|| -> Result<MutationApplyResult> {
-                    // Any error past this point is a local invariant/device/storage failure: in-place
-                    // publication has begun and the preflight above already accepted the mutation.
-                    let previous_broker_segments = broker_may_retire_segments.then(|| {
-                        state
-                            .broker
-                            .payload_segments()
-                            .into_iter()
-                            .collect::<BTreeSet<_>>()
-                    });
-                    let capture = persistence::prepare(&state, &mutation)?;
-                    let mut records = Vec::new();
-                    let reply = apply_mutation_inner(
-                        &mut state,
-                        mutation,
-                        entry.bookmark(),
-                        commit_time_nanos,
-                        Some(&database.0.segments),
-                        Some(&mut records),
-                    )?;
-                    let response = encode_database_value(&reply, "apply response")?;
-                    let staged_state = &mut *state;
-                    if let Some(previous_cursor) = broker_publish_cursor {
-                        committed_broker_segment = staged_state
-                            .broker
-                            .newest_payload_segment_after(previous_cursor);
-                    }
-                    staged_state.applied = entry.bookmark();
-                    staged_state.last_payload_checksum = Some(entry.checksum());
-                    staged_state.last_response = response.clone();
-                    if let Some(request_id) = entry.request_id() {
-                        retain_request_result(
-                            staged_state,
-                            request_id,
-                            intent_digest,
-                            response.clone(),
-                        )?;
-                    }
-                    let mut removed_requests = Vec::new();
-                    prune_request_results_captured(staged_state, &mut removed_requests)?;
-                    if let Some(previous) = previous_broker_segments {
-                        let current = staged_state
-                            .broker
-                            .payload_segments()
-                            .into_iter()
-                            .collect::<BTreeSet<_>>();
-                        retired_broker_segments.extend(previous.difference(&current).cloned());
-                    }
-                    if let Some(project) = affected_project {
-                        database.publish_reader_project(staged_state, project);
-                        if let Some(previous_name) = &previous_project_name
-                            && staged_state.projects.get(&project).is_none_or(|live| {
-                                normalize_name(&live.display_name.get()) != *previous_name
-                            })
-                        {
-                            database.0.reader_names.pin().remove(previous_name);
-                        }
-                    }
-                    if let Some(descriptor) = &committed_broker_segment {
-                        records.extend(database.0.segments.pending_operations(
-                            std::slice::from_ref(descriptor),
-                            entry.bookmark(),
-                        )?);
-                    }
-                    if !retired_broker_segments.is_empty() {
-                        let live_segments = staged_state
-                            .broker
-                            .payload_segments()
-                            .into_iter()
-                            .map(|descriptor| descriptor.file_name)
-                            .collect();
-                        records.extend(
-                            database
-                                .0
-                                .segments
-                                .reclamation_operations(&retired_broker_segments, &live_segments)?,
-                        );
-                    }
-                    let batch = persistence::finish(
-                        staged_state,
-                        capture,
-                        records,
-                        entry.request_id(),
-                        &removed_requests,
-                    )?;
-                    database.0.reader_bookmark.store(Arc::new(entry.bookmark()));
-                    Ok(MutationApplyResult {
-                        response,
-                        duplicate: false,
-                        persistence: Some(batch),
-                    })
-                })();
-            if let Err(error) = &result {
-                tracing::error!(
-                    code = ?error.code,
-                    message = %error.message,
-                    bookmark = entry.index(),
-                    "database state-machine apply invariant failed"
-                );
-                database.0.fatal_apply.store(true, Ordering::Release);
-            } else {
-                // The canonical graph mutation is committed. Release writer state before broker
-                // notification and segment reclamation.
-                drop(state);
-                if is_broker_mutation {
-                    database.0.broker_changes.send_replace(entry.index());
-                }
-            }
-            result
+            database.apply_mutation_blocking(entry)
         })
         .await
         .map_err(|error| {
@@ -3759,6 +3476,378 @@ impl MutationStateBackend for Database {
             self.0.segments.release_committed_through(batch.bookmark)?;
         }
         Ok(())
+    }
+}
+
+/// Runs ordered-write work on the dedicated writer thread itself. That thread is not an async
+/// runtime worker and waits for this result anyway, so a blocking-pool handoff only adds latency
+/// and copies. A panic still becomes an error, as it does through the blocking pool.
+fn inline_write_work<T>(name: &'static str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(Error::internal(format!("{name} worker panicked"))))
+}
+
+/// Blocking bodies of the ordered write path. The dedicated writer thread runs them inline;
+/// any other caller reaches them through the blocking pool.
+impl Database {
+    fn validate_command_blocking(&self, command: &WriteCommand) -> Result<()> {
+        let database = self;
+        database.ensure_apply_healthy()?;
+        let _apply = database.0.apply.lock();
+        let current = database.0.state.read();
+        let position = Bookmark {
+            term: current.applied.term.max(1),
+            index: current
+                .applied
+                .index
+                .checked_add(1)
+                .ok_or_else(|| Error::internal("local write index exhausted"))?,
+        };
+        validate_resolved_database_command(&current, command, position).map(|_| ())
+    }
+
+    fn reserve_command_blocking(
+        &self,
+        command: &WriteCommand,
+        position: Bookmark,
+    ) -> Result<CommandReservation> {
+        let database = self;
+        database.ensure_apply_healthy()?;
+        let _apply = database.0.apply.lock();
+        let current = database.0.state.read();
+        let mut ordered = database.0.ordered_overlay.lock();
+        if ordered.reservations.contains_key(&position.index) {
+            return Err(Error::new(
+                ErrorCode::CorruptStorage,
+                "local write position already has an ordered command reservation",
+            ));
+        }
+
+        if !ordered.reservations.is_empty() {
+            return Err(Error::retryable(
+                ErrorCode::WriteAdmissionFull,
+                "an ordered mutation is still awaiting local application",
+                Some(1),
+            ));
+        }
+        let decoded = validate_resolved_database_command(&current, command, position)?;
+        let reservation = CommandReservation::owned_serialized(position)?;
+        let token = reservation
+            .token()
+            .ok_or_else(|| Error::internal("owned database reservation has no token"))?;
+        ordered.reservations.insert(
+            position.index,
+            OrderedMutationReservation {
+                token,
+                payload_digest: *blake3::hash(&command.payload).as_bytes(),
+                request_id: command.request_id,
+                commit_time_millis: command.commit_time_millis,
+                decoded: Some(decoded),
+            },
+        );
+        Ok(reservation)
+    }
+
+    fn complete_command_reservation_blocking(
+        &self,
+        reservation: CommandReservation,
+        outcome: CommandReservationOutcome,
+    ) -> Result<()> {
+        let database = self;
+        let Some(token) = reservation.token() else {
+            return Ok(());
+        };
+        let _apply = database.0.apply.lock();
+        let mut ordered = database.0.ordered_overlay.lock();
+        let Some(record) = ordered.reservations.get(&reservation.position().index) else {
+            return Ok(());
+        };
+        if record.token != token {
+            return Ok(());
+        }
+        if outcome == CommandReservationOutcome::Rejected && reservation.may_pipeline() {
+            ordered.reservations.clear();
+        } else {
+            ordered.reservations.remove(&reservation.position().index);
+        }
+        Ok(())
+    }
+
+    fn apply_mutation_blocking(&self, entry: &MutationEntry) -> Result<MutationApplyResult> {
+        let database = self;
+        database.ensure_apply_healthy()?;
+        entry.verify()?;
+        // Reuse the reservation's decode when it is for exactly this payload and commit time.
+        // The overlay lock is released before the apply lock is taken, as in reservation.
+        let reserved = {
+            let mut ordered = database.0.ordered_overlay.lock();
+            ordered
+                .reservations
+                .get_mut(&entry.index())
+                .filter(|reservation| {
+                    reservation.commit_time_millis == entry.commit_time_millis()
+                        && reservation.request_id == entry.request_id()
+                        && reservation.payload_digest == *blake3::hash(entry.payload()).as_bytes()
+                })
+                .and_then(|reservation| reservation.decoded.take())
+        };
+        let mutation = match reserved {
+            Some(mutation) => mutation,
+            None => {
+                let mut mutation = decode_database_mutation(entry.payload())?;
+                resolve_sequencer_values(&mut mutation, entry.commit_time_millis())?;
+                mutation
+            }
+        };
+        let intent_digest = entry
+            .request_id()
+            .map(|_| request_intent_digest(&mutation))
+            .transpose()?
+            .unwrap_or([0; 32]);
+        let broker_may_retire_segments = matches!(
+            &mutation,
+            DatabaseMutation::DropProject { .. }
+                | DatabaseMutation::Broker {
+                    command: BrokerCommand::DeleteTopic { .. }
+                        | BrokerCommand::DeleteQueue { .. }
+                        | BrokerCommand::ClearTopic { .. }
+                        | BrokerCommand::Retain { .. }
+                        | BrokerCommand::UnregisterConsumer { .. }
+                        | BrokerCommand::ReleaseConnection { .. }
+                }
+        );
+        let is_broker_mutation = matches!(&mutation, DatabaseMutation::Broker { .. });
+        let commit_time_nanos = millis_to_nanos(entry.commit_time_millis())?;
+        validate_database_entry(entry, &mutation)?;
+        let _apply = database.0.apply.lock();
+        let mut state = database.0.state.write();
+
+        let previous_project_name = match &mutation {
+            DatabaseMutation::RenameProject { id, .. } => state
+                .projects
+                .get(id)
+                .map(|project| normalize_name(&project.display_name.get())),
+            _ => None,
+        };
+        let affected_project = match &mutation {
+            DatabaseMutation::CreateProject { id, .. }
+            | DatabaseMutation::RenameProject { id, .. }
+            | DatabaseMutation::DropProject { id, .. } => Some(*id),
+            _ => None,
+        };
+        if entry.index() < state.applied.index {
+            let response = match entry.request_id().and_then(|request| {
+                state
+                    .request_results
+                    .get(&request)
+                    .map(|record| record.response.clone())
+            }) {
+                Some(response) => response,
+                None => {
+                    encode_database_value(&Option::<BrokerReply>::None, "empty apply response")?
+                }
+            };
+            return Ok(MutationApplyResult {
+                response,
+                duplicate: true,
+                persistence: None,
+            });
+        }
+        if entry.index() == state.applied.index {
+            if state.last_payload_checksum != Some(entry.checksum()) {
+                database.0.fatal_apply.store(true, Ordering::Release);
+                return Err(Error::new(
+                    ErrorCode::CorruptStorage,
+                    "database mutation differs at an applied local write index",
+                ));
+            }
+            return Ok(MutationApplyResult {
+                response: state.last_response.clone(),
+                duplicate: true,
+                persistence: None,
+            });
+        }
+        if entry.index() != state.applied.index.saturating_add(1) {
+            database.0.fatal_apply.store(true, Ordering::Release);
+            return Err(Error::new(
+                ErrorCode::CorruptStorage,
+                "database mutation apply has a local write-index gap",
+            ));
+        }
+        if let Some(request_id) = entry.request_id()
+            && let Some(record) = state.request_results.get(&request_id)
+        {
+            if record.intent_digest != intent_digest {
+                database.0.fatal_apply.store(true, Ordering::Release);
+                return Err(Error::new(
+                    ErrorCode::CorruptStorage,
+                    "committed request ID refers to a different mutation intent",
+                ));
+            }
+            let response = record.response.clone();
+            state.applied = entry.bookmark();
+            database.0.reader_bookmark.store(Arc::new(entry.bookmark()));
+            state.last_payload_checksum = Some(entry.checksum());
+            state.last_response = response.clone();
+            let mut removed_requests = Vec::new();
+            if let Err(error) = prune_request_results_captured(&mut state, &mut removed_requests) {
+                database.0.fatal_apply.store(true, Ordering::Release);
+                return Err(error);
+            }
+            let capture = persistence::prepare(
+                &state,
+                &DatabaseMutation::Security {
+                    command: SecurityCommand::CleanupExpired,
+                },
+            )?;
+            let batch = persistence::finish(&state, capture, Vec::new(), None, &removed_requests)?;
+            return Ok(MutationApplyResult {
+                response,
+                duplicate: true,
+                persistence: Some(batch),
+            });
+        }
+
+        let broker_publish_cursor = matches!(
+            &mutation,
+            DatabaseMutation::Broker {
+                command: BrokerCommand::PublishKafkaBatch { .. }
+                    | BrokerCommand::PublishAmqp { .. }
+                    | BrokerCommand::PublishAmqpBatch { .. }
+                    | BrokerCommand::PublishAmqpUniformBatch { .. }
+            }
+        )
+        .then(|| state.broker.message_cursor());
+        let mut committed_broker_segment = None;
+        let mut retired_broker_segments = Vec::new();
+        // Admission already checked the exact predecessor while excluding other writers.
+        // Replaying persisted entries has no live reservation and needs its own preflight.
+        let reserved = {
+            let ordered = database.0.ordered_overlay.lock();
+            if let Some(reservation) = ordered.reservations.get(&entry.index()) {
+                if reservation.payload_digest != *blake3::hash(entry.payload()).as_bytes()
+                    || reservation.request_id != entry.request_id()
+                    || reservation.commit_time_millis != entry.commit_time_millis()
+                {
+                    return Err(Error::new(
+                        ErrorCode::CorruptStorage,
+                        "committed write differs from its validated reservation",
+                    ));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !reserved {
+            validate_sequencer_mutation(&state, &mutation, entry.bookmark(), commit_time_nanos)?;
+        }
+        let result = (|| -> Result<MutationApplyResult> {
+            // Any error past this point is a local invariant/device/storage failure: in-place
+            // publication has begun and the preflight above already accepted the mutation.
+            let previous_broker_segments = broker_may_retire_segments.then(|| {
+                state
+                    .broker
+                    .payload_segments()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+            });
+            let capture = persistence::prepare(&state, &mutation)?;
+            let mut records = Vec::new();
+            let reply = apply_mutation_inner(
+                &mut state,
+                mutation,
+                entry.bookmark(),
+                commit_time_nanos,
+                Some(&database.0.segments),
+                Some(&mut records),
+            )?;
+            let response = encode_database_value(&reply, "apply response")?;
+            let staged_state = &mut *state;
+            if let Some(previous_cursor) = broker_publish_cursor {
+                committed_broker_segment = staged_state
+                    .broker
+                    .newest_payload_segment_after(previous_cursor);
+            }
+            staged_state.applied = entry.bookmark();
+            staged_state.last_payload_checksum = Some(entry.checksum());
+            staged_state.last_response = response.clone();
+            if let Some(request_id) = entry.request_id() {
+                retain_request_result(staged_state, request_id, intent_digest, response.clone())?;
+            }
+            let mut removed_requests = Vec::new();
+            prune_request_results_captured(staged_state, &mut removed_requests)?;
+            if let Some(previous) = previous_broker_segments {
+                let current = staged_state
+                    .broker
+                    .payload_segments()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>();
+                retired_broker_segments.extend(previous.difference(&current).cloned());
+            }
+            if let Some(project) = affected_project {
+                database.publish_reader_project(staged_state, project);
+                if let Some(previous_name) = &previous_project_name
+                    && staged_state.projects.get(&project).is_none_or(|live| {
+                        normalize_name(&live.display_name.get()) != *previous_name
+                    })
+                {
+                    database.0.reader_names.pin().remove(previous_name);
+                }
+            }
+            if let Some(descriptor) = &committed_broker_segment {
+                records.extend(
+                    database
+                        .0
+                        .segments
+                        .pending_operations(std::slice::from_ref(descriptor), entry.bookmark())?,
+                );
+            }
+            if !retired_broker_segments.is_empty() {
+                let live_segments = staged_state
+                    .broker
+                    .payload_segments()
+                    .into_iter()
+                    .map(|descriptor| descriptor.file_name)
+                    .collect();
+                records.extend(
+                    database
+                        .0
+                        .segments
+                        .reclamation_operations(&retired_broker_segments, &live_segments)?,
+                );
+            }
+            let batch = persistence::finish(
+                staged_state,
+                capture,
+                records,
+                entry.request_id(),
+                &removed_requests,
+            )?;
+            database.0.reader_bookmark.store(Arc::new(entry.bookmark()));
+            Ok(MutationApplyResult {
+                response,
+                duplicate: false,
+                persistence: Some(batch),
+            })
+        })();
+        if let Err(error) = &result {
+            tracing::error!(
+                code = ?error.code,
+                message = %error.message,
+                bookmark = entry.index(),
+                "database state-machine apply invariant failed"
+            );
+            database.0.fatal_apply.store(true, Ordering::Release);
+        } else {
+            // The canonical graph mutation is committed. Release writer state before broker
+            // notification and segment reclamation.
+            drop(state);
+            if is_broker_mutation {
+                database.0.broker_changes.send_replace(entry.index());
+            }
+        }
+        result
     }
 }
 
@@ -3792,7 +3881,7 @@ impl Database {
             working: Arc::clone(&snapshot),
             bookmark: current_bookmark,
             consistency,
-            batches: Vec::new(),
+            retained: TransactionBatch::default(),
             accounted_bytes: 0,
         };
         state.accounted_bytes = MIN_TRANSACTION_ACCOUNTED_BYTES;
@@ -3849,6 +3938,222 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// Where a handed-out embedding job came from, which decides how it settles.
+enum EmbeddingOrigin {
+    /// A durable pending-owner record, retired once its owner settles without failing.
+    Pending { key: Vec<u8>, value: Vec<u8> },
+    /// A recovery seed: the `s/` marker it belongs to, or `None` for the startup pass.
+    Seed { marker: Option<Arc<[u8]>> },
+}
+
+/// The durable embedding cursor. It retains only positions, the active seed iterator, and the
+/// records of the batch in flight; source text stays on the canonical graph.
+struct EmbeddingCursor {
+    records: RecordStore,
+    initializer: Arc<super::embedding_jobs::InitializeProject>,
+    database: std::sync::Weak<DatabaseInner>,
+    startup_projects: Vec<ProjectId>,
+    startup: std::vec::IntoIter<ProjectId>,
+    startup_done: bool,
+    seed: Option<super::embedding_jobs::EmbeddingSeed>,
+    /// The `s/` marker whose seed is active; `None` while a startup seed runs.
+    seed_marker: Option<(Arc<[u8]>, Vec<u8>)>,
+    /// Markers of exhausted seeds, retired once every job they handed out has settled.
+    settling_markers: Vec<(Arc<[u8]>, Vec<u8>)>,
+    /// Markers with a failed owner: kept so the seed runs again on a later pass.
+    failed_markers: std::collections::BTreeSet<Arc<[u8]>>,
+    in_flight: Vec<(super::embedding_jobs::EmbeddingJob, EmbeddingOrigin)>,
+    marker_position: Option<Vec<u8>>,
+    pending_position: Option<Vec<u8>>,
+    /// A startup-seed owner failed: run the startup pass again after this one.
+    retry_startup: bool,
+}
+
+impl EmbeddingCursor {
+    /// Applies the outcomes of the previous batch. A pending record is retired unless its owner
+    /// failed (kept for retry) or published vectors (that commit retires it).
+    fn settle(
+        &mut self,
+        published: &[(super::embedding_jobs::EmbeddingOwner, u64)],
+        failed: &[(super::embedding_jobs::EmbeddingOwner, u64)],
+    ) -> Result<()> {
+        for (job, origin) in std::mem::take(&mut self.in_flight) {
+            let outcome = (job.owner, job.revision);
+            let did_fail = failed.contains(&outcome);
+            match origin {
+                EmbeddingOrigin::Pending { key, value } => {
+                    if !did_fail && !published.contains(&outcome) {
+                        self.records.remove_if_value(&key, &value)?;
+                    }
+                }
+                EmbeddingOrigin::Seed {
+                    marker: Some(marker),
+                } if did_fail => {
+                    self.failed_markers.insert(marker);
+                }
+                EmbeddingOrigin::Seed { marker: None } if did_fail => self.retry_startup = true,
+                EmbeddingOrigin::Seed { .. } => {}
+            }
+        }
+        self.finalize_markers()
+    }
+
+    /// Retires the markers of exhausted seeds whose owners all settled without failing.
+    fn finalize_markers(&mut self) -> Result<()> {
+        for (key, value) in std::mem::take(&mut self.settling_markers) {
+            if !self.failed_markers.remove(&key) {
+                self.records.remove_if_value(&key, &value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_seed(
+        &mut self,
+        project: ProjectId,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        match (self.initializer)(project, cancellation) {
+            Ok(seed) => self.seed = seed,
+            Err(error) if error.code == ErrorCode::ProjectNotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// The next owner: startup seeds, then `s/` recovery markers, then pending records. At the
+    /// end of the pass the positions reset only when `reset_at_end`, so a partly gathered batch
+    /// finishes before the next pass begins.
+    fn next_owner(
+        &mut self,
+        cancellation: &tokio_util::sync::CancellationToken,
+        reset_at_end: bool,
+    ) -> Result<Option<(super::embedding_jobs::EmbeddingJob, EmbeddingOrigin)>> {
+        loop {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if let Some(seed) = &mut self.seed {
+                if let Some(job) = seed.next() {
+                    let marker = self.seed_marker.as_ref().map(|(key, _)| Arc::clone(key));
+                    return job.map(|job| Some((job, EmbeddingOrigin::Seed { marker })));
+                }
+                self.seed = None;
+                if let Some(marker) = self.seed_marker.take() {
+                    self.settling_markers.push(marker);
+                }
+            }
+            if !self.startup_done {
+                if let Some(project) = self.startup.next() {
+                    self.start_seed(project, cancellation)?;
+                    continue;
+                }
+                self.startup_done = true;
+            }
+            if let Some((key, value)) = self
+                .records
+                .next_after(b"s/", self.marker_position.as_deref())?
+            {
+                let id =
+                    Uuid::from_slice(&key[2..]).map_err(|e| Error::invalid_data(e.to_string()))?;
+                self.start_seed(ProjectId(id), cancellation)?;
+                self.marker_position = Some(key.clone());
+                let marker = (Arc::<[u8]>::from(key), value);
+                if self.seed.is_some() {
+                    self.seed_marker = Some(marker);
+                } else {
+                    self.settling_markers.push(marker);
+                }
+                continue;
+            }
+            let Some((key, value)) = self.records.next_after(
+                persistence::EMBEDDING_PENDING,
+                self.pending_position.as_deref(),
+            )?
+            else {
+                if reset_at_end {
+                    self.pending_position = None;
+                    self.marker_position = None;
+                    if self.retry_startup {
+                        self.startup = self.startup_projects.clone().into_iter();
+                        self.startup_done = false;
+                        self.retry_startup = false;
+                    }
+                }
+                return Ok(None);
+            };
+            let mut job = match persistence::decode_pending(&key, &value) {
+                Ok(job) => job,
+                Err(error) => {
+                    // An undecodable record can never become valid. Retire it instead of
+                    // failing every pass, which would stall embedding for every owner.
+                    tracing::error!(code = ?error.code, message = %error.message,
+                        "retiring an undecodable pending embedding record");
+                    self.records.remove_if_value(&key, &value)?;
+                    self.pending_position = Some(key);
+                    continue;
+                }
+            };
+            if job.owner.kind == crate::types::EntityKind::Relationship {
+                let Some(inner) = self.database.upgrade() else {
+                    return Ok(None);
+                };
+                if let Ok((project, _)) =
+                    Database(inner).capture_canonical_project(job.owner.project)
+                {
+                    job.relationship_scope_revision =
+                        Some(project.indexes.relationship_semantic_revision());
+                }
+            }
+            self.pending_position = Some(key.clone());
+            return Ok(Some((job, EmbeddingOrigin::Pending { key, value })));
+        }
+    }
+}
+
+/// True when every vector this owner feeds is already current at `revision`, so loading it
+/// would select no text and publish nothing. Mirrors the chunk selection in the embedding
+/// worker's load callback; recovery uses it to skip current owners without a worker round trip.
+fn embedding_owner_is_current(
+    project: &ProjectState,
+    owner: super::embedding_jobs::EmbeddingOwner,
+    revision: u64,
+) -> bool {
+    let semantic_index = match owner.kind {
+        crate::types::EntityKind::Node => crate::graph::SEMANTIC_NODE_INDEX,
+        crate::types::EntityKind::Relationship => crate::graph::SEMANTIC_RELATIONSHIP_INDEX,
+    };
+    let current_vector = |name: &str| {
+        project
+            .indexes
+            .vector_search_source(name)
+            .and_then(|(column, _)| {
+                column
+                    .has_owner_spans(owner.entity_id)
+                    .then(|| column.row_revision(owner.entity_id))
+                    .flatten()
+            })
+            .is_some_and(|row| row >= revision)
+    };
+    let included = embedding_relationship_included(project, owner);
+    if project.indexes.contains(semantic_index)
+        && ((!included
+            && project
+                .indexes
+                .vector_search_source(semantic_index)
+                .is_some_and(|(vectors, _)| vectors.has_owner_spans(owner.entity_id)))
+            || (included && !current_vector(semantic_index)))
+    {
+        return false;
+    }
+    owner.kind != crate::types::EntityKind::Node
+        || project
+            .indexes
+            .embedding_definitions()
+            .into_iter()
+            .all(|definition| current_vector(&definition.name))
 }
 
 fn embedding_owner_dependencies(
@@ -4088,12 +4393,7 @@ impl QueryExecutor for Database {
         request: QueryRequest,
         emit: &mut dyn FnMut(QueryStreamEvent) -> Result<()>,
     ) -> Result<()> {
-        let mut statistics = QueryResultStatistics::new();
-        self.execute_autocommit(request, &mut |mut event| {
-            statistics.observe(&event)?;
-            statistics.settle(&mut event);
-            emit(event)
-        })
+        self.execute_with_statistics(request, None, emit)
     }
 
     fn begin(
@@ -4122,10 +4422,13 @@ struct TransactionState {
     working: Arc<ProjectState>,
     bookmark: Bookmark,
     consistency: CommitAcknowledgement,
-    batches: Vec<Arc<TransactionBatch>>,
+    /// Every statement's output, appended in order. Later statements read these as slices, so
+    /// a statement costs its own mutations rather than a copy of the whole transaction.
+    retained: TransactionBatch,
     accounted_bytes: usize,
 }
 
+#[derive(Default)]
 struct TransactionBatch {
     dependencies: TransactionDependencies,
     graph_mutations: Vec<GraphMutation>,
@@ -4249,16 +4552,6 @@ impl QueryTransaction for DatabaseTransaction {
         };
         let provisional = state.bookmark.index.saturating_add(1);
         let text_embedding = self.database.0.text_embedding.read().clone();
-        let prior_graph = state
-            .batches
-            .iter()
-            .flat_map(|batch| batch.graph_mutations.iter().cloned())
-            .collect::<Vec<_>>();
-        let prior_temporal = state
-            .batches
-            .iter()
-            .flat_map(|batch| batch.temporal_mutations.iter().cloned())
-            .collect::<Vec<_>>();
         let output = execute_on_project_with_clock(
             &state.working,
             &request,
@@ -4266,8 +4559,8 @@ impl QueryTransaction for DatabaseTransaction {
             provisional,
             full_capabilities(),
             text_embedding.as_deref(),
-            &prior_graph,
-            &prior_temporal,
+            &state.retained.graph_mutations,
+            &state.retained.temporal_mutations,
             None,
             Some(state.started_time_nanos),
         )?;
@@ -4277,25 +4570,29 @@ impl QueryTransaction for DatabaseTransaction {
                 "schema and index DDL is autocommit-only",
             ));
         }
-        let vectors = Vec::new();
-        let batch = Arc::new(TransactionBatch {
+        let batch = TransactionBatch {
             dependencies: output.dependencies,
             graph_mutations: output.graph_mutations,
             temporal_mutations: output.temporal_mutations,
-            vector_mutations: vectors,
-        });
-        let next_bytes = state
-            .accounted_bytes
-            .checked_add(transaction_batch_bytes(
-                &batch,
-                self.database.0.transactions.maximum_encoded_bytes(),
-            )?)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ResultBudgetExceeded,
-                    "transaction retained bytes overflow",
-                )
-            })?;
+            vector_mutations: Vec::new(),
+        };
+        // Encoding a statement only measures it; without an admission limit nothing reads it.
+        let next_bytes = if self.database.0.transactions.is_limited() {
+            state
+                .accounted_bytes
+                .checked_add(transaction_batch_bytes(
+                    &batch,
+                    self.database.0.transactions.maximum_encoded_bytes(),
+                )?)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ResultBudgetExceeded,
+                        "transaction retained bytes overflow",
+                    )
+                })?
+        } else {
+            state.accounted_bytes
+        };
         self.database.0.transactions.resize(self.id, next_bytes)?;
         let emitted = emit_result(
             request.request_id,
@@ -4328,7 +4625,16 @@ impl QueryTransaction for DatabaseTransaction {
                 TransactionTerminal::SequencerChanged => transaction_sequencer_changed_error(),
             });
         }
-        state.batches.push(batch);
+        merge_dependencies(&mut state.retained.dependencies, batch.dependencies);
+        state.retained.graph_mutations.extend(batch.graph_mutations);
+        state
+            .retained
+            .temporal_mutations
+            .extend(batch.temporal_mutations);
+        state
+            .retained
+            .vector_mutations
+            .extend(batch.vector_mutations);
         state.accounted_bytes = next_bytes;
         Ok(())
     }
@@ -4371,10 +4677,12 @@ impl DatabaseTransaction {
             .get(&self.project)
             .cloned()
             .ok_or_else(|| Error::new(ErrorCode::ProjectFenced, "project was deleted"))?;
-        let mut dependencies = TransactionDependencies::default();
-        for batch in state.batches.iter() {
-            merge_dependencies(&mut dependencies, batch.dependencies.clone());
-        }
+        let TransactionBatch {
+            dependencies,
+            graph_mutations,
+            temporal_mutations,
+            vector_mutations,
+        } = state.retained;
         validate_dependencies(&dependencies, &current, state.bookmark.index)?;
         let next_index = self
             .database
@@ -4382,16 +4690,12 @@ impl DatabaseTransaction {
             .index
             .checked_add(1)
             .ok_or_else(|| Error::internal("log index exhausted"))?;
-        let graph = state
-            .batches
-            .iter()
-            .flat_map(|batch| batch.graph_mutations.iter().cloned())
+        let graph = graph_mutations
+            .into_iter()
             .map(|mutation| retag_graph_mutation(mutation, next_index))
             .collect::<Vec<_>>();
-        let temporal = state
-            .batches
-            .iter()
-            .flat_map(|batch| batch.temporal_mutations.iter().cloned())
+        let temporal = temporal_mutations
+            .into_iter()
             .map(|mut mutation| {
                 mutation.sample.sequence_index = next_index;
                 PersistedTemporalMutation {
@@ -4402,10 +4706,8 @@ impl DatabaseTransaction {
                 }
             })
             .collect::<Vec<_>>();
-        let vectors = state
-            .batches
-            .iter()
-            .flat_map(|batch| batch.vector_mutations.iter().cloned())
+        let vectors = vector_mutations
+            .into_iter()
             .map(|mutation| retag_vector_mutation(mutation, next_index))
             .collect::<Vec<_>>();
         let timeout = self
@@ -5433,11 +5735,12 @@ fn validate_resolved_database_command(
             Some(1),
         ));
     }
-    let intent_digest = request_intent_digest(&mutation)?;
+    // The digest serializes and hashes the whole mutation, so it is computed only for a request
+    // ID that was already committed; most writes, and every broker publish, carry none.
     if let Some(request_id) = command.request_id
         && let Some(record) = state.request_results.get(&request_id)
     {
-        if record.intent_digest != intent_digest {
+        if record.intent_digest != request_intent_digest(&mutation)? {
             return Err(Error::new(
                 ErrorCode::ProtocolViolation,
                 "request ID was already committed for a different mutation: the request ID is an \
@@ -8474,7 +8777,7 @@ mod project_lifecycle_tests {
                 working: Arc::clone(&snapshot),
                 bookmark,
                 consistency: CommitAcknowledgement::Published,
-                batches: Vec::new(),
+                retained: TransactionBatch::default(),
                 accounted_bytes: MIN_TRANSACTION_ACCOUNTED_BYTES,
             })),
         })
@@ -10650,7 +10953,7 @@ mod project_lifecycle_tests {
         let publish_project = project.clone();
         let pending = std::sync::atomic::AtomicBool::new(true);
         let queue = DurableEmbeddingWorker::start(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 Ok(pending
                     .swap(false, Ordering::AcqRel)
                     .then_some(EmbeddingJob {
@@ -10661,7 +10964,9 @@ mod project_lifecycle_tests {
                         },
                         revision: 2000,
                         relationship_scope_revision: None,
-                    }))
+                    })
+                    .into_iter()
+                    .collect())
             }),
             EmbeddingCallbacks {
                 load: Arc::new(move |job, _| {
@@ -10681,6 +10986,7 @@ mod project_lifecycle_tests {
                             text,
                         }],
                         is_current: None,
+                        job: None,
                     }))
                 }),
                 publish: Arc::new(move |_, vectors, _| {

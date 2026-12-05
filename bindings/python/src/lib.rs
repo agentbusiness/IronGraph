@@ -531,13 +531,9 @@ impl EmbeddedDatabase {
     }
 
     fn cancel(&self, py: Python<'_>, operation_id: &str) -> PyResult<bool> {
-        py.detach(|| {
-            let guard = self.database.read().map_err(python_error)?;
-            Ok(guard
-                .as_ref()
-                .ok_or_else(|| python_error("database is closed"))?
-                .cancel(operation_id))
-        })
+        // Never takes the database lock: a running query holds it, and a pending close would
+        // queue this call behind the very operation it is meant to stop.
+        Ok(py.detach(|| self.database.cancel(operation_id)))
     }
 
     #[pyo3(signature = (request, *, options=None))]

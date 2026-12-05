@@ -6,6 +6,9 @@ use candle_nn::{
 };
 use serde::Deserialize;
 
+/// Query rows per attention pass for long inputs.
+const ATTENTION_QUERY_CHUNK: usize = 256;
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct EncoderConfig {
     hidden_size: usize,
@@ -140,6 +143,22 @@ impl Encoder {
         })
     }
     pub(super) fn forward(&self, ids: &Tensor, attention: &Tensor) -> CandleResult<Tensor> {
+        let sequence = ids.dims2()?.1;
+        // Short rows keep the single dense pass. Long rows attend in query chunks, so peak memory
+        // is chunk × keys instead of keys²: about 50 MB instead of several GB at 8,192 tokens.
+        let chunk = (sequence > 2 * ATTENTION_QUERY_CHUNK).then_some(ATTENTION_QUERY_CHUNK);
+        self.forward_with_query_chunks(ids, attention, chunk)
+    }
+
+    /// The encoder forward. With `query_chunk`, attention runs over that many query rows at a
+    /// time. Softmax is per row, so every row sees exactly the same scores; local layers read only
+    /// the keys inside the window, because every key outside it is masked to an exact zero.
+    fn forward_with_query_chunks(
+        &self,
+        ids: &Tensor,
+        attention: &Tensor,
+        query_chunk: Option<usize>,
+    ) -> CandleResult<Tensor> {
         let (batch, sequence) = ids.dims2()?;
         if batch == 0
             || sequence == 0
@@ -151,19 +170,28 @@ impl Encoder {
         let global = ((1. - attention.to_dtype(DType::F32)?)? * f32::MIN as f64)?
             .unsqueeze(1)?
             .unsqueeze(1)?;
-        let local: Vec<f32> = (0..sequence)
-            .flat_map(|i| {
-                (0..sequence).map(move |j| {
-                    if i.abs_diff(j) > self.local_window / 2 {
-                        f32::NEG_INFINITY
-                    } else {
-                        0.
-                    }
+        let half_window = self.local_window / 2;
+        let band = |rows: std::ops::Range<usize>, keys: std::ops::Range<usize>| {
+            let width = keys.len();
+            let height = rows.len();
+            let mask: Vec<f32> = rows
+                .flat_map(|i| {
+                    keys.clone().map(move |j| {
+                        if i.abs_diff(j) > half_window {
+                            f32::NEG_INFINITY
+                        } else {
+                            0.
+                        }
+                    })
                 })
-            })
-            .collect();
-        let local =
-            Tensor::from_vec(local, (sequence, sequence), ids.device())?.broadcast_add(&global)?;
+                .collect();
+            Tensor::from_vec(mask, (height, width), ids.device())
+        };
+        let local = match query_chunk {
+            None => Some(band(0..sequence, 0..sequence)?.broadcast_add(&global)?),
+            Some(_) => None,
+        };
+        let scale = (self.hidden as f64 / self.heads as f64).sqrt();
         let cos = self.rope_cos.narrow(0, 0, sequence)?.contiguous()?;
         let sin = self.rope_sin.narrow(0, 0, sequence)?.contiguous()?;
         let mut hidden = ids.apply(&self.embeddings)?.apply(&self.embedding_norm)?;
@@ -181,17 +209,54 @@ impl Encoder {
             let q = candle_nn::rotary_emb::rope(&qkv.i(0)?.contiguous()?, &cos, &sin)?;
             let k = candle_nn::rotary_emb::rope(&qkv.i(1)?.contiguous()?, &cos, &sin)?;
             let v = qkv.i(2)?.contiguous()?;
-            let scores = (q.matmul(&k.t()?)? / (self.hidden as f64 / self.heads as f64).sqrt())?
-                .to_dtype(DType::F32)?
-                .broadcast_add(if index % self.global_every == 0 {
-                    &global
-                } else {
-                    &local
-                })?;
+            let is_global = index % self.global_every == 0;
             // Masking and softmax stay FP32, including on FP16 devices.
-            let attended = candle_nn::ops::softmax_last_dim(&scores)?
-                .to_dtype(v.dtype())?
-                .matmul(&v)?
+            let context = match (query_chunk, &local) {
+                (None, Some(local)) => {
+                    let scores = (q.matmul(&k.t()?)? / scale)?
+                        .to_dtype(DType::F32)?
+                        .broadcast_add(if is_global { &global } else { local })?;
+                    candle_nn::ops::softmax_last_dim(&scores)?
+                        .to_dtype(v.dtype())?
+                        .matmul(&v)?
+                }
+                (Some(chunk), _) => {
+                    let chunk = chunk.max(1);
+                    let mut parts = Vec::with_capacity(sequence.div_ceil(chunk));
+                    for start in (0..sequence).step_by(chunk) {
+                        let rows = start..(start + chunk).min(sequence);
+                        let keys = if is_global {
+                            0..sequence
+                        } else {
+                            start.saturating_sub(half_window)
+                                ..(rows.end + half_window).min(sequence)
+                        };
+                        let mask = if is_global {
+                            global.clone()
+                        } else {
+                            band(rows.clone(), keys.clone())?.broadcast_add(&global.narrow(
+                                3,
+                                keys.start,
+                                keys.len(),
+                            )?)?
+                        };
+                        let queries = q.narrow(2, rows.start, rows.len())?.contiguous()?;
+                        let chunk_keys = k.narrow(2, keys.start, keys.len())?.contiguous()?;
+                        let chunk_values = v.narrow(2, keys.start, keys.len())?.contiguous()?;
+                        let scores = (queries.matmul(&chunk_keys.t()?)? / scale)?
+                            .to_dtype(DType::F32)?
+                            .broadcast_add(&mask)?;
+                        parts.push(
+                            candle_nn::ops::softmax_last_dim(&scores)?
+                                .to_dtype(v.dtype())?
+                                .matmul(&chunk_values)?,
+                        );
+                    }
+                    Tensor::cat(&parts, 2)?
+                }
+                (None, None) => candle_core::bail!("dense attention mask is missing"),
+            };
+            let attended = context
                 .transpose(1, 2)?
                 .reshape((batch, sequence, self.hidden))?
                 .apply(&layer.attention_out)?;
@@ -234,13 +299,17 @@ mod tests {
     use candle_core::Device;
 
     fn small_encoder() -> CandleResult<Encoder> {
+        small_encoder_with_positions(256)
+    }
+
+    fn small_encoder_with_positions(positions: usize) -> CandleResult<Encoder> {
         let config = EncoderConfig {
             hidden_size: 8,
             intermediate_size: 12,
             vocab_size: 32,
             num_hidden_layers: 4,
             num_attention_heads: 2,
-            max_position_embeddings: 256,
+            max_position_embeddings: positions,
             layer_norm_eps: 1e-5,
             global_attn_every_n_layers: 3,
             global_rope_theta: 160_000.,
@@ -327,6 +396,48 @@ mod tests {
         assert!(encoder.resident_bytes() > 0);
         Ok(())
     }
+    fn assert_close(actual: &Tensor, expected: &Tensor) -> CandleResult<()> {
+        let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(actual.len(), expected.len());
+        for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert!(a.is_finite() && (a - b).abs() < 1e-5, "{index}: {a} vs {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_attention_matches_dense_attention() -> CandleResult<()> {
+        let encoder = small_encoder_with_positions(1024)?;
+        // A long row, and a batch whose first row is padded across several chunks and windows.
+        let tokens = (0..700)
+            .map(|i| (i * 7 % 31 + 1) as u32)
+            .collect::<Vec<_>>();
+        let ids = Tensor::from_slice(&tokens, (1, 700), &Device::Cpu)?;
+        let mask = ids.ones_like()?;
+        let dense = encoder.forward_with_query_chunks(&ids, &mask, None)?;
+        for chunk in [1, 37, 64, 256, 699, 700, 4096] {
+            let chunked = encoder.forward_with_query_chunks(&ids, &mask, Some(chunk))?;
+            assert_close(&chunked, &dense)?;
+        }
+        assert_close(&encoder.forward(&ids, &mask)?, &dense)?;
+
+        let mut batch = tokens[..300].to_vec();
+        batch.resize(700, 0);
+        batch.extend(&tokens);
+        let mut padded = vec![1_u32; 300];
+        padded.resize(700, 0);
+        padded.extend(vec![1; 700]);
+        let ids = Tensor::from_vec(batch, (2, 700), &Device::Cpu)?;
+        let mask = Tensor::from_vec(padded, (2, 700), &Device::Cpu)?;
+        let dense = encoder.forward_with_query_chunks(&ids, &mask, None)?;
+        for chunk in [29, 256] {
+            let chunked = encoder.forward_with_query_chunks(&ids, &mask, Some(chunk))?;
+            assert_close(&chunked, &dense)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn invalid_shapes_return_errors_instead_of_panics() -> CandleResult<()> {
         let encoder = small_encoder()?;

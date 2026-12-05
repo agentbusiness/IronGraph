@@ -149,14 +149,19 @@ impl Database {
                 _ => unreachable!(),
             };
             if let Err(error) = loaded {
-                let _ = runner.run(
-                    &format!("DROP PROJECT {} CASCADE", spec.name),
-                    BTreeMap::new(),
-                );
-                return Err(Error::new(
-                    error.code,
-                    format!("dataset `{}` import stopped: {}", spec.name, error.message),
-                ));
+                // The import's own request may already be cancelled or past its deadline, which
+                // is often why it stopped. Cleanup runs regardless; otherwise the next import
+                // would find a partial project and report it as already present.
+                let message = match runner
+                    .run_cleanup(&format!("DROP PROJECT {} CASCADE", spec.name))
+                {
+                    Ok(()) => format!("dataset `{}` import stopped: {}", spec.name, error.message),
+                    Err(cleanup) => format!(
+                        "dataset `{}` import stopped: {}; removing the partial project failed: {}",
+                        spec.name, error.message, cleanup.message
+                    ),
+                };
+                return Err(Error::new(error.code, message));
             }
             "imported"
         };
@@ -198,6 +203,19 @@ impl<'a> DatasetRunner<'a> {
             }
             Ok(())
         })
+    }
+
+    /// Runs a cleanup statement that must not inherit the import's cancellation or deadline.
+    fn run_cleanup(&mut self, query: &str) -> Result<()> {
+        let mut request = self.template.clone();
+        request.request_id = Uuid::new_v4();
+        request.project_id = None;
+        request.query = query.to_owned();
+        request.parameters = BTreeMap::new();
+        request.bookmark = None;
+        request.cancellation = tokio_util::sync::CancellationToken::new();
+        request.deadline = None;
+        self.database.execute_autocommit(request, &mut |_| Ok(()))
     }
 
     fn rows(&mut self, query: &str, rows: Vec<Value>) -> Result<()> {

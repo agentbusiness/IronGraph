@@ -8,6 +8,8 @@ publish = false
 [features]
 default = ["accelerator"]
 accelerator = ["irongraph-graph/accelerator"]
+# The inactive resident accelerator execution stack, kept for possible future use.
+legacy-graph = ["accelerator"]
 
 [dependencies]
 irongraph-types = { path = "../types" }

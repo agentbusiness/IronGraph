@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphEdge, GraphNode } from '../types';
 import {
+  largest,
   analysisForMerged,
   buildMergedGraph,
   buildScene,
@@ -241,5 +242,14 @@ describe('withAlpha', () => {
     expect(withAlpha('rgb(1, 2, 3)', 0.5)).toBe('rgba(1, 2, 3, 0.5)');
     expect(withAlpha('rgb(1 2 3)', 0.5)).toBe('rgba(1 2 3 / 0.5)');
     expect(withAlpha('currentColor', 0.5)).toBe('currentColor');
+  });
+});
+
+describe('largest', () => {
+  it('handles more values than a spread call can take', () => {
+    const values = Array.from({ length: 300_000 }, (_, index) => index);
+    expect(largest(values, 1)).toBe(299_999);
+    expect(largest([], 1)).toBe(1);
+    expect(largest([0.25, 0.5], Number.EPSILON)).toBe(0.5);
   });
 });

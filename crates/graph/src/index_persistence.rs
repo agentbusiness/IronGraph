@@ -6,12 +6,72 @@ use crate::persistence::{PersistenceOp, corrupt, decode, ids, key, put};
 pub struct IndexPersistenceSelection {
     nodes: BTreeMap<crate::NodeId, Option<u32>>,
     owners: BTreeSet<u64>,
-    vector_rows: BTreeMap<(PropertyId, u64), Option<usize>>,
+    /// Each selected owner's row in each vector column and that row's persisted state, so only
+    /// rows that actually change are re-encoded.
+    vector_rows: BTreeMap<(PropertyId, u64), SelectedVectorRow>,
+    /// Column sequences at selection; a column whose sequence advanced rewrites its metadata.
+    vector_sequences: BTreeMap<PropertyId, u64>,
     runtimes: BTreeMap<String, usize>,
     descriptors: BTreeMap<String, (GraphIndexDefinition, DerivedIndexState, Option<String>)>,
     scalar_properties: BTreeMap<crate::NodeId, BTreeSet<PropertyId>>,
     scalar_all: BTreeSet<crate::NodeId>,
     vector_properties: BTreeSet<PropertyId>,
+}
+
+/// A vector row's slot and the identity of everything [`VectorRow`] persists from it.
+#[derive(Clone, PartialEq)]
+struct SelectedVectorRow {
+    row: Option<usize>,
+    state: Option<VectorRowState>,
+}
+
+/// Holding the payload keeps its allocation alive until persistence, so pointer identity cannot
+/// be confused with a later payload allocated at the same address.
+#[derive(Clone)]
+struct VectorRowState {
+    entity: u64,
+    deleted_revision: u64,
+    payload: Option<Arc<VectorPayload>>,
+    revision: u64,
+    dirty: Option<u64>,
+}
+
+impl PartialEq for VectorRowState {
+    fn eq(&self, other: &Self) -> bool {
+        self.entity == other.entity
+            && self.deleted_revision == other.deleted_revision
+            && self.revision == other.revision
+            && self.dirty == other.dirty
+            && match (&self.payload, &other.payload) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+fn vector_row_state(matrix: &VectorIndex, row: usize) -> Option<VectorRowState> {
+    let slot = matrix.store.slots.get(row)?;
+    let payload = slot.payload.load_full();
+    Some(VectorRowState {
+        entity: slot.entity_id.load(std::sync::atomic::Ordering::Acquire),
+        deleted_revision: slot
+            .deleted_revision
+            .load(std::sync::atomic::Ordering::Acquire),
+        revision: payload.as_ref().map_or(0, |payload| {
+            payload.revision.load(std::sync::atomic::Ordering::Acquire)
+        }),
+        payload,
+        dirty: matrix.store.dirty.get(&row),
+    })
+}
+
+fn select_vector_row(matrix: &VectorIndex, owner: u64) -> SelectedVectorRow {
+    let row = matrix.store.rows.get(&owner);
+    SelectedVectorRow {
+        row,
+        state: row.and_then(|row| vector_row_state(matrix, row)),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,9 +130,15 @@ impl IndexCatalog {
     pub fn include_persistence_owner(&self, selected: &mut IndexPersistenceSelection, owner: u64) {
         selected.owners.insert(owner);
         for (property, matrix) in self.vector_columns.iter() {
-            selected
-                .vector_rows
-                .insert((property, owner), matrix.store.rows.get(&owner));
+            // Callers include an owner after changing it in place (a freshness advance), so its
+            // state is not captured: an uncaptured row always differs and is always persisted.
+            selected.vector_rows.insert(
+                (property, owner),
+                SelectedVectorRow {
+                    row: matrix.store.rows.get(&owner),
+                    state: None,
+                },
+            );
         }
     }
 
@@ -148,19 +214,30 @@ impl IndexCatalog {
                     selected.owners.insert(*entity_id);
                     selected.vector_rows.insert(
                         (*property, *entity_id),
-                        self.vector_columns
-                            .get(property)
-                            .and_then(|matrix| matrix.store.rows.get(entity_id)),
+                        self.vector_columns.get(property).map_or(
+                            SelectedVectorRow {
+                                row: None,
+                                state: None,
+                            },
+                            |matrix| select_vector_row(&matrix, *entity_id),
+                        ),
                     );
                 }
             }
         }
         for (property, matrix) in self.vector_columns.iter() {
             selected.vector_properties.insert(property);
+            selected.vector_sequences.insert(
+                property,
+                matrix
+                    .store
+                    .sequence
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
             for owner in &selected.owners {
                 selected
                     .vector_rows
-                    .insert((property, *owner), matrix.store.rows.get(owner));
+                    .insert((property, *owner), select_vector_row(&matrix, *owner));
             }
         }
         for (name, entry) in self.entries.iter() {
@@ -191,7 +268,6 @@ impl IndexCatalog {
         catalog_changed: bool,
     ) -> Result<Vec<PersistenceOp>> {
         let mut output = Vec::new();
-        let mut cold_vectors = BTreeSet::new();
         let changed_runtime = self.entries.iter().any(|(name, entry)| {
             selected.runtimes.get(&name).is_none_or(|old| {
                 *old != entry
@@ -258,19 +334,24 @@ impl IndexCatalog {
                 )?);
             }
             match entry.runtime.as_deref() {
-                Some(RuntimeIndex::Vector { property, .. }) => {
-                    if cold {
-                        cold_vectors.insert(*property);
-                    }
-                }
+                // A new ANN runtime is derived state persisted in its descriptor above; it never
+                // changes canonical vector rows, which are rewritten only for a new column.
+                Some(RuntimeIndex::Vector { .. }) => {}
                 Some(_) => {
                     let prefix = named(b"i/2", &name);
                     let mut rows = BTreeSet::new();
                     if cold {
+                        // The prefix delete clears every membership, so a cold build writes only
+                        // the label's members: no per-node deletes for the rest of the graph.
                         output.push(PersistenceOp::DeletePrefix {
                             prefix: prefix.clone(),
                         });
-                        rows.extend(graph.nodes().map(|node| node.dense()));
+                        rows.extend(
+                            graph
+                                .nodes()
+                                .filter(|node| node.labels().contains(&entry.definition.label))
+                                .map(|node| node.dense()),
+                        );
                     }
                     for (id, old) in &selected.nodes {
                         if selected.scalar_all.contains(id)
@@ -313,7 +394,7 @@ impl IndexCatalog {
                             .flatten();
                         if let Some(value) = membership {
                             output.push(put(record, &value)?);
-                        } else {
+                        } else if !cold {
                             output.push(PersistenceOp::Delete { key: record });
                         }
                     }
@@ -332,8 +413,7 @@ impl IndexCatalog {
             }
         }
         for (property, matrix) in self.vector_columns.iter() {
-            let cold =
-                cold_vectors.contains(&property) || !selected.vector_properties.contains(&property);
+            let cold = !selected.vector_properties.contains(&property);
             let mut rows = BTreeSet::new();
             if cold {
                 rows.extend(0..matrix.row_count());
@@ -342,16 +422,23 @@ impl IndexCatalog {
                 });
             }
             for owner in &selected.owners {
-                rows.extend(
-                    selected
-                        .vector_rows
-                        .get(&(property, *owner))
-                        .copied()
-                        .flatten(),
-                );
-                rows.extend(matrix.store.rows.get(owner));
+                let before = selected.vector_rows.get(&(property, *owner));
+                let current = select_vector_row(&matrix, *owner);
+                // An owner whose row neither moved nor changed persists exactly what is stored.
+                if before == Some(&current) {
+                    continue;
+                }
+                rows.extend(before.and_then(|before| before.row));
+                rows.extend(current.row);
             }
-            if cold || !rows.is_empty() || catalog_changed {
+            let sequence_advanced = selected.vector_sequences.get(&property).copied()
+                != Some(
+                    matrix
+                        .store
+                        .sequence
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+            if cold || !rows.is_empty() || catalog_changed || sequence_advanced {
                 output.push(put(
                     key(b"i/3", &[property.0]),
                     &VectorMetadata {
@@ -721,6 +808,139 @@ mod tests {
             loaded.relationship_semantic_state(),
             (RelationshipSemanticScope::All, 2)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cold_index_on_a_small_label_writes_only_its_members() -> Result<()> {
+        let graph = GraphStore::default();
+        let rare = graph.catalog().intern_label("Rare")?;
+        let common = graph.catalog().intern_label("Common")?;
+        let property = graph.catalog().intern_property("rank")?;
+        for id in 1..=2_000 {
+            graph.insert_node(crate::NodeInput {
+                id: crate::NodeId(id),
+                layer: crate::Layer::Observed,
+                revision: 1,
+                labels: vec![if id % 400 == 0 { rare } else { common }],
+                properties: vec![(property, ScalarValue::Integer(id as i64))],
+            })?;
+        }
+        let catalog = IndexCatalog::default();
+        let selection = catalog.prepare_persistence(&graph, &[], &[])?;
+        catalog.create(
+            &graph,
+            GraphIndexDefinition {
+                name: "rare".into(),
+                kind: GraphIndexKind::Equality,
+                label: rare,
+                properties: vec![property],
+                unique: false,
+            },
+        )?;
+        let changes = catalog.persistence_changes(&graph, &selection, true)?;
+        let memberships = |op: &&PersistenceOp| match op {
+            PersistenceOp::Put { key, .. } | PersistenceOp::Delete { key } => {
+                key.starts_with(b"i/2")
+            }
+            _ => false,
+        };
+        assert!(
+            !changes
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Delete { key } if key.starts_with(b"i/2"))),
+            "the prefix delete already cleared non-members"
+        );
+        assert_eq!(changes.iter().filter(memberships).count(), 5);
+        let mut records = BTreeMap::new();
+        apply_records(&mut records, changes);
+        let loaded = restore(&graph, &records)?;
+        let values = BTreeMap::from([(property, ScalarValue::Integer(800))]);
+        assert_eq!(
+            loaded.equality_candidates_named("rare", rare, &values)?,
+            catalog.equality_candidates_named("rare", rare, &values)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrelated_property_write_re_encodes_no_vector_rows() -> Result<()> {
+        let graph = GraphStore::default();
+        let property = graph.catalog().intern_property("counter")?;
+        for id in 1..=3 {
+            graph.insert_node(crate::NodeInput {
+                id: crate::NodeId(id),
+                layer: crate::Layer::Observed,
+                revision: 1,
+                labels: Vec::new(),
+                properties: Vec::new(),
+            })?;
+        }
+        let catalog = IndexCatalog::default();
+        let initial = catalog.prepare_persistence(&graph, &[], &[])?;
+        catalog.initialize_semantic(EmbeddingProfile::new(
+            [1; 32],
+            [2; 32],
+            4,
+            EmbeddingDType::F16,
+            true,
+            Similarity::Cosine,
+        )?)?;
+        let nodes = catalog
+            .vector_columns
+            .get(&SEMANTIC_NODE_PROPERTY)
+            .ok_or_else(|| corrupt("node vectors missing"))?;
+        for id in 1..=3 {
+            nodes.upsert_quantized(id, &nodes.quantize(&[1.0, 0.0, 0.0, 0.0])?, 1)?;
+        }
+        let mut records = BTreeMap::new();
+        apply_records(
+            &mut records,
+            catalog.persistence_changes(&graph, &initial, true)?,
+        );
+        let mutation = GraphMutation::SetNodeProperty {
+            node: crate::NodeId(2),
+            property,
+            value: ScalarValue::Integer(1),
+            revision: 2,
+        };
+        let selection =
+            catalog.prepare_persistence(&graph, std::slice::from_ref(&mutation), &[])?;
+        catalog.before_graph_apply(&graph, &mutation)?;
+        graph.apply(mutation.clone())?;
+        catalog.after_graph_apply(&graph, &mutation)?;
+        let changes = catalog.persistence_changes(&graph, &selection, false)?;
+        assert!(
+            !changes
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Put { key, .. } if key.starts_with(b"i/4"))),
+            "an owner whose vector did not change keeps its stored row"
+        );
+        // A real vector change is still persisted.
+        let vector = ResolvedVectorMutation::Upsert {
+            property: SEMANTIC_NODE_PROPERTY,
+            entity_id: 2,
+            coordinates: nodes.quantize(&[0.0, 1.0, 0.0, 0.0])?,
+            revision: 3,
+        };
+        let selection = catalog.prepare_persistence(&graph, &[], std::slice::from_ref(&vector))?;
+        nodes.upsert_quantized(2, &nodes.quantize(&[0.0, 1.0, 0.0, 0.0])?, 3)?;
+        let changes = catalog.persistence_changes(&graph, &selection, false)?;
+        assert_eq!(
+            changes
+                .iter()
+                .filter(
+                    |op| matches!(op, PersistenceOp::Put { key, .. } if key.starts_with(b"i/4"))
+                )
+                .count(),
+            1
+        );
+        apply_records(&mut records, changes);
+        let loaded = restore(&graph, &records)?;
+        let (source, _) = loaded
+            .vector_search_source(SEMANTIC_NODE_INDEX)
+            .ok_or_else(|| corrupt("restored node vectors missing"))?;
+        assert_eq!(source.row_revision(2), Some(3));
         Ok(())
     }
 

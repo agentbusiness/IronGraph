@@ -59,6 +59,175 @@ where
     .await
     .map_err(|error| Error::internal(format!("Bolt codec worker failed: {error}")))?
 }
+
+/// Codec work over at most this many bytes of input, or of estimated output, runs inline on the
+/// connection task. PackStream encoding or decoding of 64 KiB takes tens of microseconds, less
+/// than a blocking-pool round trip, so offloading a typical 10-byte `SUCCESS` or a small `RUN`
+/// only adds latency. Larger work still moves to the bounded codec pool so it never stalls a
+/// runtime worker.
+const INLINE_CODEC_BYTES: usize = 64 * 1024;
+
+/// Runs `work` inline when `estimated_bytes` is within [`INLINE_CODEC_BYTES`], otherwise on the
+/// bounded codec pool. Both paths run the same closure, so results are byte-identical.
+async fn sized_codec_work<T, F>(estimated_bytes: usize, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    if estimated_bytes <= INLINE_CODEC_BYTES {
+        work()
+    } else {
+        codec_work(work).await
+    }
+}
+
+/// Approximate encoded size of `value`, at least one byte per value and never below the
+/// payload bytes it carries. The walk stops as soon as the estimate exceeds `limit`, so the
+/// estimate itself costs at most about `limit` steps however large the value is.
+fn estimated_packstream_bytes(value: &PackStreamValue, limit: usize) -> usize {
+    let mut total = 0_usize;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        total = total.saturating_add(match value {
+            PackStreamValue::Null | PackStreamValue::Boolean(_) => 1,
+            PackStreamValue::Integer(_) | PackStreamValue::Float(_) => 9,
+            PackStreamValue::Bytes(bytes) => bytes.len().saturating_add(5),
+            PackStreamValue::String(text) => text.len().saturating_add(5),
+            PackStreamValue::List(values) | PackStreamValue::Structure { fields: values, .. } => {
+                // Every child encodes to at least one byte; count that before queueing them.
+                total = total.saturating_add(values.len());
+                if total > limit {
+                    return total;
+                }
+                pending.extend(values);
+                5
+            }
+            PackStreamValue::Map(entries) => {
+                total = total.saturating_add(entries.len().saturating_mul(2));
+                if total > limit {
+                    return total;
+                }
+                for (key, value) in entries {
+                    total = total.saturating_add(key.len().saturating_add(5));
+                    pending.push(value);
+                }
+                5
+            }
+        });
+        if total > limit {
+            return total;
+        }
+    }
+    total
+}
+
+/// Approximate encoded size of the rows a cursor batch still has to encode, with the same
+/// early stop as [`estimated_packstream_bytes`].
+fn estimated_batch_bytes(batch: &CursorBatch, limit: usize) -> usize {
+    let mut total = 0_usize;
+    for column in &batch.columns {
+        for value in column.as_slice() {
+            total = total.saturating_add(estimated_typed_bytes(value, limit.saturating_sub(total)));
+            if total > limit {
+                return total;
+            }
+        }
+    }
+    total
+}
+
+/// Approximate encoded size of one result value, with the same early stop as
+/// [`estimated_packstream_bytes`]. It recurses exactly where the encoder recurses.
+fn estimated_typed_bytes(value: &TypedValue, limit: usize) -> usize {
+    fn add(total: &mut usize, bytes: usize) {
+        *total = total.saturating_add(bytes);
+    }
+    fn properties(map: &BTreeMap<String, TypedValue>, total: &mut usize, limit: usize) {
+        for (key, value) in map {
+            if *total > limit {
+                return;
+            }
+            add(total, key.len().saturating_add(5));
+            let bytes = estimated_typed_bytes(value, limit.saturating_sub(*total));
+            add(total, bytes);
+        }
+    }
+    fn node(node: &super::ResultNode, total: &mut usize, limit: usize) {
+        // Structure header, numeric id, label list and property map headers, and the id string.
+        add(total, node.id.len().saturating_add(32));
+        for label in &node.labels {
+            add(total, label.len().saturating_add(5));
+        }
+        properties(&node.properties, total, limit);
+    }
+    fn relationship(edge: &super::RelationshipValue, total: &mut usize, limit: usize) {
+        add(
+            total,
+            edge.id
+                .len()
+                .saturating_add(edge.source.len())
+                .saturating_add(edge.target.len())
+                .saturating_add(edge.relationship_type.len())
+                .saturating_add(64),
+        );
+        properties(&edge.properties, total, limit);
+    }
+    let mut total = 0_usize;
+    match value {
+        TypedValue::Null | TypedValue::Boolean(_) => add(&mut total, 1),
+        TypedValue::Integer(_) | TypedValue::Float(_) => add(&mut total, 9),
+        TypedValue::Date(_) => add(&mut total, 11),
+        TypedValue::Time { .. } | TypedValue::Duration { .. } => add(&mut total, 40),
+        TypedValue::DateTime { timezone, .. } => add(
+            &mut total,
+            timezone.as_ref().map_or(0, String::len).saturating_add(40),
+        ),
+        TypedValue::String(text) => add(&mut total, text.len().saturating_add(5)),
+        TypedValue::Bytes(bytes) => add(&mut total, bytes.len().saturating_add(5)),
+        TypedValue::Vector(values) => {
+            add(&mut total, values.len().saturating_mul(9).saturating_add(5));
+        }
+        TypedValue::List(values) => {
+            add(&mut total, 5);
+            for value in values {
+                if total > limit {
+                    break;
+                }
+                let bytes = estimated_typed_bytes(value, limit.saturating_sub(total));
+                add(&mut total, bytes);
+            }
+        }
+        TypedValue::Map(entries) => {
+            add(&mut total, 5);
+            properties(entries, &mut total, limit);
+        }
+        TypedValue::Node(value) => node(value, &mut total, limit),
+        TypedValue::Relationship(edge) => relationship(edge, &mut total, limit),
+        TypedValue::Path(path) => {
+            // Structure and list headers plus two sequence indices per relationship.
+            add(
+                &mut total,
+                path.relationships
+                    .len()
+                    .saturating_mul(18)
+                    .saturating_add(20),
+            );
+            for value in &path.nodes {
+                if total > limit {
+                    break;
+                }
+                node(value, &mut total, limit);
+            }
+            for edge in &path.relationships {
+                if total > limit {
+                    break;
+                }
+                relationship(edge, &mut total, limit);
+            }
+        }
+    }
+    total
+}
 const MAX_VALUE_DEPTH: usize = 64;
 const CURSOR_EVENT_CAPACITY: usize = 2;
 
@@ -104,8 +273,19 @@ impl BoltServer {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
-                    stream.set_nodelay(true)?;
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(error) => {
+                            super::pause_after_accept_error("bolt", &error).await;
+                            continue;
+                        }
+                    };
+                    // A socket the peer already reset cannot take options; drop only that
+                    // connection.
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::debug!(%error, "dropping Bolt connection that rejected TCP_NODELAY");
+                        continue;
+                    }
                     let executor = Arc::clone(&self.executor);
                     connections.spawn(async move {
                         let _ = BoltSession::new(executor).serve(stream).await;
@@ -426,7 +606,9 @@ impl BoltSession {
         {
             return Err(protocol_state("RUN", self.state));
         }
-        let (fields, query, parameters) = codec_work(move || {
+        let estimated = estimated_packstream_bytes(&fields[0], INLINE_CODEC_BYTES)
+            .saturating_add(estimated_packstream_bytes(&fields[1], INLINE_CODEC_BYTES));
+        let (fields, query, parameters) = sized_codec_work(estimated, move || {
             let mut fields = fields;
             let query = as_string_ref(&fields[0])
                 .ok_or_else(|| {
@@ -957,7 +1139,8 @@ impl BoltCursor {
                 }
                 if batch.next_row < batch.row_count {
                     let cancellation = self.cancellation.clone();
-                    let mut batch = codec_work(move || {
+                    let estimated = estimated_batch_bytes(&batch, INLINE_CODEC_BYTES);
+                    let mut batch = sized_codec_work(estimated, move || {
                         let mut bytes = 0usize;
                         while batch.next_row < batch.row_count && bytes < 64 * 1024 {
                             if cancellation.is_cancelled() {
@@ -999,7 +1182,8 @@ impl BoltCursor {
                     self.batch = Some(batch);
                     return Ok(Some(record));
                 }
-                codec_work(move || {
+                let estimated = estimated_batch_bytes(&batch, INLINE_CODEC_BYTES);
+                sized_codec_work(estimated, move || {
                     drop(batch);
                     Ok(())
                 })
@@ -1215,8 +1399,10 @@ where
         ));
     }
     let supported = handshake[4..]
-        .chunks_exact(4)
-        .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_be_bytes(*chunk))
         .any(proposal_includes_v5_0);
     let selected = if supported {
         BOLT_V5_0.to_be_bytes()
@@ -1249,7 +1435,8 @@ async fn read_messages<R>(
                 return;
             }
         };
-        let value = match codec_work(move || decode_packstream(&encoded)).await {
+        let value = match sized_codec_work(encoded.len(), move || decode_packstream(&encoded)).await
+        {
             Ok(value) => value,
             Err(error) => {
                 interrupt.cancel_active();
@@ -1305,7 +1492,7 @@ where
             if message_bytes == 0 {
                 continue;
             }
-            return codec_work(move || {
+            return sized_codec_work(message_bytes, move || {
                 let mut message = Vec::with_capacity(message_bytes);
                 for chunk in chunks {
                     message.extend_from_slice(&chunk);
@@ -1336,7 +1523,8 @@ async fn write_owned_message<S>(stream: &mut S, value: PackStreamValue) -> Resul
 where
     S: AsyncWrite + Unpin,
 {
-    let payload = codec_work(move || {
+    let estimated = estimated_packstream_bytes(&value, INLINE_CODEC_BYTES);
+    let payload = sized_codec_work(estimated, move || {
         let mut payload = Vec::new();
         encode_packstream(&value, &mut payload)?;
         Ok(payload)
@@ -3585,6 +3773,129 @@ mod tests {
         serving
             .await
             .map_err(|error| Error::internal(format!("Bolt server task failed: {error}")))??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod inline_codec_tests {
+    use super::{
+        INLINE_CODEC_BYTES, PackStreamValue, encode_packstream, encode_typed_value,
+        estimated_packstream_bytes, estimated_typed_bytes, sized_codec_work, write_encoded_message,
+        write_owned_message,
+    };
+    use crate::{
+        Result,
+        protocol::{PathValue, RelationshipValue, ResultNode, TypedValue},
+    };
+    use std::collections::BTreeMap;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_codec_steps_run_inline_and_large_steps_stay_offloaded() -> Result<()> {
+        let caller = std::thread::current().id();
+        let inline = sized_codec_work(INLINE_CODEC_BYTES, || Ok(std::thread::current().id()));
+        assert_eq!(inline.await?, caller, "small codec work must not offload");
+        let offloaded =
+            sized_codec_work(INLINE_CODEC_BYTES + 1, || Ok(std::thread::current().id()));
+        assert_ne!(offloaded.await?, caller, "large codec work must offload");
+
+        // A small SUCCESS takes the inline path and its wire bytes are unchanged.
+        let success = PackStreamValue::Structure {
+            signature: 0x70,
+            fields: vec![PackStreamValue::Map(BTreeMap::from([(
+                "t_first".to_owned(),
+                PackStreamValue::Integer(0),
+            )]))],
+        };
+        assert!(estimated_packstream_bytes(&success, INLINE_CODEC_BYTES) <= INLINE_CODEC_BYTES);
+        let mut encoded = Vec::new();
+        encode_packstream(&success, &mut encoded)?;
+        let mut expected = Vec::new();
+        write_encoded_message(&mut expected, &encoded).await?;
+        let mut written = Vec::new();
+        write_owned_message(&mut written, success).await?;
+        assert_eq!(written, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn size_estimates_bound_the_encoding_and_stop_early() -> Result<()> {
+        let values = [
+            PackStreamValue::Null,
+            PackStreamValue::Integer(i64::MIN),
+            PackStreamValue::Float(1.5),
+            PackStreamValue::String("x".repeat(70_000)),
+            PackStreamValue::Bytes(vec![7; 300]),
+            PackStreamValue::List((0..1_000).map(PackStreamValue::Integer).collect()),
+            PackStreamValue::Map(BTreeMap::from([
+                ("a".to_owned(), PackStreamValue::Boolean(true)),
+                (
+                    "nested".to_owned(),
+                    PackStreamValue::Structure {
+                        signature: 0x44,
+                        fields: vec![PackStreamValue::Integer(70_000)],
+                    },
+                ),
+            ])),
+        ];
+        for value in &values {
+            let mut encoded = Vec::new();
+            encode_packstream(value, &mut encoded)?;
+            assert!(estimated_packstream_bytes(value, usize::MAX) >= encoded.len());
+        }
+        // A huge value is recognised as large without walking all of it.
+        let huge = PackStreamValue::List(vec![PackStreamValue::Null; 4_000_000]);
+        assert!(estimated_packstream_bytes(&huge, INLINE_CODEC_BYTES) > INLINE_CODEC_BYTES);
+
+        let node = |id: &str| ResultNode {
+            id: id.to_owned(),
+            labels: vec!["Person".to_owned()],
+            properties: BTreeMap::from([("name".to_owned(), TypedValue::String("Ada".to_owned()))]),
+        };
+        let edge = RelationshipValue {
+            id: "9".to_owned(),
+            source: "1".to_owned(),
+            target: "2".to_owned(),
+            relationship_type: "KNOWS".to_owned(),
+            properties: BTreeMap::from([("since".to_owned(), TypedValue::Integer("1".into()))]),
+        };
+        let typed = [
+            TypedValue::Null,
+            TypedValue::Integer("-9223372036854775808".to_owned()),
+            TypedValue::Date(-1_000_000),
+            TypedValue::DateTime {
+                seconds: i64::MAX,
+                nanos: 999_999_999,
+                timezone: Some("Europe/Budapest".to_owned()),
+            },
+            TypedValue::Duration {
+                months: i64::MAX,
+                days: i64::MIN,
+                seconds: i64::MAX,
+                nanos: 999_999_999,
+            },
+            TypedValue::Vector(vec![1.0; 100]),
+            TypedValue::Node(node("1")),
+            TypedValue::Relationship(edge.clone()),
+            TypedValue::Path(PathValue {
+                nodes: vec![node("1"), node("2")],
+                relationships: vec![edge],
+            }),
+            TypedValue::List(vec![TypedValue::Map(BTreeMap::from([(
+                "k".to_owned(),
+                TypedValue::Bytes(vec![1; 40]),
+            )]))]),
+        ];
+        for value in &typed {
+            let mut encoded = Vec::new();
+            encode_typed_value(value, &mut encoded)?;
+            assert!(
+                estimated_typed_bytes(value, usize::MAX) >= encoded.len(),
+                "{value:?}"
+            );
+        }
+        let huge = TypedValue::List(vec![TypedValue::Null; 4_000_000]);
+        assert!(estimated_typed_bytes(&huge, INLINE_CODEC_BYTES) > INLINE_CODEC_BYTES);
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -21,11 +21,110 @@ type Key = (u8, u64, PropertyId);
 mod persistence;
 pub use persistence::TemporalPersistenceSelection;
 
+/// One entity's samples in append order, as `(event time, sequence, row)` entries.
+///
+/// Written only under the temporal writer lock and read concurrently: an entry is fully stored
+/// before `len` publishes it. A full or mostly-expired block is replaced by a compacted copy in
+/// the column's entity map; readers keep the block they pinned. Expired rows stay listed until
+/// then and are skipped because their canonical sample is gone.
+#[derive(Debug)]
+struct EntityHistory {
+    entries: Box<[HistoryEntry]>,
+    len: AtomicUsize,
+    /// Every entry's `(time, sequence)` is at least its predecessor's, so time ranges can be
+    /// found by binary search. Cleared, before `len` publishes it, by an out-of-order append.
+    ordered: AtomicBool,
+    /// Listed rows whose samples have since expired.
+    removed: AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct HistoryEntry {
+    time: AtomicI64,
+    sequence: AtomicU64,
+    row: AtomicU64,
+}
+
+impl EntityHistory {
+    fn with_entries(entries: &[(i64, u64, u64)]) -> Self {
+        let capacity = entries.len().saturating_mul(2).max(2);
+        let history = Self {
+            entries: (0..capacity).map(|_| HistoryEntry::default()).collect(),
+            len: AtomicUsize::new(0),
+            ordered: AtomicBool::new(true),
+            removed: AtomicUsize::new(0),
+        };
+        for &(time, sequence, row) in entries {
+            history.try_push(time, sequence, row);
+        }
+        history
+    }
+
+    /// The published length and order flag, read in that order so the flag covers every entry
+    /// the length publishes.
+    fn snapshot(&self) -> (usize, bool) {
+        let len = self.len.load(Ordering::Acquire);
+        (len, self.ordered.load(Ordering::Relaxed))
+    }
+
+    fn entry(&self, index: usize) -> (i64, u64, u64) {
+        let entry = &self.entries[index];
+        (
+            entry.time.load(Ordering::Relaxed),
+            entry.sequence.load(Ordering::Relaxed),
+            entry.row.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Writer only. False when the block is full.
+    fn try_push(&self, time: i64, sequence: u64, row: u64) -> bool {
+        let len = self.len.load(Ordering::Relaxed);
+        let Some(entry) = self.entries.get(len) else {
+            return false;
+        };
+        if let Some(previous) = len.checked_sub(1).map(|last| self.entry(last))
+            && (time, sequence) < (previous.0, previous.1)
+        {
+            self.ordered.store(false, Ordering::Relaxed);
+        }
+        entry.time.store(time, Ordering::Relaxed);
+        entry.sequence.store(sequence, Ordering::Relaxed);
+        entry.row.store(row, Ordering::Relaxed);
+        self.len.store(len + 1, Ordering::Release);
+        true
+    }
+
+    /// Writer only: the live entries, in append order, plus an optional new one.
+    fn compacted(&self, live: impl Fn(u64) -> bool, push: Option<(i64, u64, u64)>) -> Self {
+        let (len, _) = self.snapshot();
+        let mut entries = (0..len)
+            .map(|index| self.entry(index))
+            .filter(|(_, _, row)| live(*row))
+            .collect::<Vec<_>>();
+        entries.extend(push);
+        Self::with_entries(&entries)
+    }
+
+    /// Index of the first entry whose time is not below `time`; valid only when ordered.
+    fn first_at_or_after(&self, len: usize, time: i64) -> usize {
+        let (mut low, mut high) = (0, len);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.entry(middle).0 < time {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+}
+
 #[derive(Debug)]
 struct Column {
     declaration: ArcSwap<TemporalDeclaration>,
     rows: HashMap<u64, TemporalSample>,
-    entities: HashMap<u64, Arc<HashMap<u64, ()>>>,
+    entities: HashMap<u64, EntityHistory>,
     current: HashMap<u64, u64>,
     expiry: Mutex<BTreeMap<(i64, u64), ()>>,
     rollups: HashMap<String, ()>,
@@ -57,11 +156,34 @@ impl Column {
         keys.sort_unstable();
         keys
     }
+    /// Rows of the entity's live samples, in append order.
     fn entity_rows(&self, entity: u64) -> Vec<u64> {
-        let index = self.entities.pin().get(&entity).cloned();
-        index
-            .map(|index| index.pin().iter().map(|(row, ())| *row).collect())
-            .unwrap_or_default()
+        let entities = self.entities.pin();
+        let Some(history) = entities.get(&entity) else {
+            return Vec::new();
+        };
+        let rows = self.rows.pin();
+        let (len, _) = history.snapshot();
+        (0..len)
+            .map(|index| history.entry(index).2)
+            .filter(|row| rows.contains_key(row))
+            .collect()
+    }
+    /// Records one expired row of an entity, compacting its history once most rows expired.
+    fn note_expired(&self, entity: u64) {
+        let entities = self.entities.pin();
+        let Some(history) = entities.get(&entity) else {
+            return;
+        };
+        let removed = history.removed.fetch_add(1, Ordering::Relaxed) + 1;
+        let (len, _) = history.snapshot();
+        if len >= 8 && removed.saturating_mul(2) > len {
+            let rows = self.rows.pin();
+            entities.insert(
+                entity,
+                history.compacted(|row| rows.contains_key(&row), None),
+            );
+        }
     }
     fn samples(&self) -> impl Iterator<Item = TemporalSample> + '_ {
         self.keys().into_iter().filter_map(|row| self.sample(row))
@@ -89,18 +211,27 @@ impl Column {
             .is_none_or(|previous| {
                 (time, sample.sequence_index) > (previous.event_time_nanos, previous.sequence_index)
             });
+        let sequence = sample.sequence_index;
         self.rows.pin().insert(row, sample);
-        let index = {
+        {
             let entities = self.entities.pin();
-            if let Some(index) = entities.get(&entity) {
-                Arc::clone(index)
-            } else {
-                let index = Arc::new(HashMap::new());
-                entities.insert(entity, Arc::clone(&index));
-                index
+            match entities.get(&entity) {
+                Some(history) if history.try_push(time, sequence, row) => {}
+                Some(history) => {
+                    // Full: grow into a compacted copy holding only live rows.
+                    let rows = self.rows.pin();
+                    let grown = history
+                        .compacted(|row| rows.contains_key(&row), Some((time, sequence, row)));
+                    entities.insert(entity, grown);
+                }
+                None => {
+                    entities.insert(
+                        entity,
+                        EntityHistory::with_entries(&[(time, sequence, row)]),
+                    );
+                }
             }
-        };
-        index.pin().insert(row, ());
+        }
         self.expiry
             .lock()
             .map_err(|_| Error::internal("temporal expiry writer poisoned"))?
@@ -128,117 +259,11 @@ impl Column {
     }
 }
 
-#[derive(Debug)]
-struct Bucket {
-    value: ArcSwap<RollupBucket>,
-    numbers: Mutex<BTreeMap<OrderedFloat<f64>, u64>>,
-    source_rows: AtomicU64,
-}
-
+/// A declared rollup. Its buckets are computed from the canonical samples when read; nothing is
+/// maintained on append or expiry, so writes pay nothing for an accelerator no query reads.
 #[derive(Debug)]
 struct Rollup {
     definition: TemporalRollupDefinition,
-    buckets: HashMap<(u64, i64), Arc<Bucket>>,
-}
-
-impl Rollup {
-    fn apply(&self, sample: &TemporalSample, remove: bool) -> Result<()> {
-        let number = match sample.value {
-            ScalarValue::Integer(value) => Some(value as f64),
-            ScalarValue::Float(value) => Some(value.into_inner()),
-            _ => None,
-        };
-        let end = sample.event_time_nanos.checked_add(1).ok_or_else(|| {
-            Error::new(
-                ErrorCode::TemporalRange,
-                "sample timestamp cannot form a range",
-            )
-        })?;
-        for (start, end) in
-            TemporalStore::window_boundaries(sample.event_time_nanos, end, &self.definition.window)?
-        {
-            let key = (sample.entity_id, start);
-            let bucket = {
-                let buckets = self.buckets.pin();
-                if let Some(bucket) = buckets.get(&key) {
-                    Arc::clone(bucket)
-                } else if remove {
-                    continue;
-                } else {
-                    let bucket = Arc::new(Bucket {
-                        value: ArcSwap::from_pointee(RollupBucket::empty(start, end)),
-                        numbers: Mutex::new(BTreeMap::new()),
-                        source_rows: AtomicU64::new(0),
-                    });
-                    buckets.insert(key, Arc::clone(&bucket));
-                    bucket
-                }
-            };
-            let mut numbers = bucket
-                .numbers
-                .lock()
-                .map_err(|_| Error::internal("rollup writer poisoned"))?;
-            let source_rows = if remove {
-                bucket
-                    .source_rows
-                    .fetch_sub(1, Ordering::Relaxed)
-                    .saturating_sub(1)
-            } else {
-                bucket
-                    .source_rows
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1)
-            };
-            if let Some(number) = number {
-                let numeric = OrderedFloat(number);
-                if remove {
-                    if let Some(count) = numbers.get_mut(&numeric) {
-                        *count -= 1;
-                        if *count == 0 {
-                            numbers.remove(&numeric);
-                        }
-                    }
-                } else {
-                    *numbers.entry(numeric).or_default() += 1;
-                }
-            }
-            let previous = bucket.value.load();
-            let count = if number.is_none() {
-                previous.count
-            } else if remove {
-                previous.count.saturating_sub(1)
-            } else {
-                previous.count.saturating_add(1)
-            };
-            let sum = if count == 0 {
-                None
-            } else {
-                Some(
-                    previous.sum.unwrap_or(0.0)
-                        + number.map_or(0.0, |number| if remove { -number } else { number }),
-                )
-            };
-            let next = RollupBucket {
-                start_nanos: start,
-                end_nanos: end,
-                count,
-                sum,
-                min: numbers
-                    .first_key_value()
-                    .map(|(value, _)| value.into_inner()),
-                max: numbers
-                    .last_key_value()
-                    .map(|(value, _)| value.into_inner()),
-                avg: sum.map(|sum| sum / count as f64),
-            };
-            drop(previous);
-            bucket.value.store(Arc::new(next));
-            if source_rows == 0 {
-                self.buckets.pin().remove(&key);
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Default)]
@@ -393,14 +418,9 @@ impl TemporalStore {
             ));
         }
         // Rollup boundaries must be valid before publishing the canonical sample.
-        for name in column
-            .rollups
-            .pin()
-            .iter()
-            .map(|(name, ())| name.clone())
-            .collect::<Vec<_>>()
-        {
-            if let Some(rollup) = self.state.rollups.pin().get(&name) {
+        let rollups = self.state.rollups.pin();
+        for (name, ()) in column.rollups.pin().iter() {
+            if let Some(rollup) = rollups.get(name) {
                 let end = sample.event_time_nanos.checked_add(1).ok_or_else(|| {
                     Error::new(
                         ErrorCode::TemporalRange,
@@ -429,25 +449,8 @@ impl TemporalStore {
         let column = self
             .column(key)
             .ok_or_else(|| Error::internal("temporal column disappeared"))?;
-        // A single borrowed sample supplies derived aggregates, then moves into its canonical row.
-        self.apply_rollups(&column, &sample, false)?;
         column.insert(sample)?;
         self.expire(key, now)
-    }
-    fn apply_rollups(&self, column: &Column, sample: &TemporalSample, remove: bool) -> Result<()> {
-        let names = column
-            .rollups
-            .pin()
-            .iter()
-            .map(|(name, ())| name.clone())
-            .collect::<Vec<_>>();
-        for name in names {
-            let rollup = self.state.rollups.pin().get(&name).cloned();
-            if let Some(rollup) = rollup {
-                rollup.apply(sample, remove)?;
-            }
-        }
-        Ok(())
     }
     fn expire(&self, key: Key, now: i64) -> Result<()> {
         let column = self
@@ -475,11 +478,8 @@ impl TemporalStore {
             };
             let sample = column.sample(row);
             if let Some(sample) = sample {
-                self.apply_rollups(&column, &sample, true)?;
                 column.rows.pin().remove(&row);
-                if let Some(index) = column.entities.pin().get(&sample.entity_id) {
-                    index.pin().remove(&row);
-                }
+                column.note_expired(sample.entity_id);
                 if column.current.pin().get(&sample.entity_id) == Some(&row) {
                     affected_entities.insert(sample.entity_id);
                 }
@@ -492,6 +492,21 @@ impl TemporalStore {
         // Every returned read value owns only its currently borrowed scalar allocation.
         column.rows.guard().flush();
         Ok(())
+    }
+    /// Oldest event time a sample of this column may have and still be served at `now`.
+    ///
+    /// Expiry physically removes samples only when the column is written, so an idle column can
+    /// still hold samples past retention. Readers apply this horizon so expired samples are never
+    /// returned, whether or not they have been removed yet.
+    pub fn retention_horizon(
+        &self,
+        kind: EntityKind,
+        target: u64,
+        property: PropertyId,
+        now: i64,
+    ) -> Option<i64> {
+        let column = self.column(Self::key(kind, target, property))?;
+        Some(now.saturating_sub(column.declaration.load().retention_nanos))
     }
     pub fn current(
         &self,
@@ -514,11 +529,28 @@ impl TemporalStore {
         bookmark: u64,
     ) -> Option<TemporalSample> {
         let column = self.column(Self::key(kind, target, property))?;
-        column
-            .entity_rows(entity)
-            .into_iter()
-            .filter_map(|row| column.sample(row))
-            .filter(|sample| sample.event_time_nanos <= when && sample.sequence_index <= bookmark)
+        let entities = column.entities.pin();
+        let history = entities.get(&entity)?;
+        let rows = column.rows.pin();
+        let (len, ordered) = history.snapshot();
+        let visible = |(time, sequence, _): (i64, u64, u64)| time <= when && sequence <= bookmark;
+        if ordered {
+            // Newest first from the last entry at or before `when`: the first visible live entry
+            // is the maximum. Equal keys resolve to the later append, as the scan below does.
+            let end = when
+                .checked_add(1)
+                .map_or(len, |after| history.first_at_or_after(len, after));
+            return (0..end).rev().find_map(|index| {
+                let entry = history.entry(index);
+                visible(entry)
+                    .then(|| rows.get(&entry.2).cloned())
+                    .flatten()
+            });
+        }
+        (0..len)
+            .map(|index| history.entry(index))
+            .filter(|entry| visible(*entry))
+            .filter_map(|entry| rows.get(&entry.2).cloned())
             .max_by_key(|sample| (sample.event_time_nanos, sample.sequence_index))
     }
     pub fn history(
@@ -540,17 +572,36 @@ impl TemporalStore {
         let column = self
             .column(Self::key(kind, target, property))
             .ok_or_else(|| Error::new(ErrorCode::QueryType, "property is not declared temporal"))?;
-        let mut samples = column
-            .entity_rows(entity)
-            .into_iter()
-            .filter_map(|row| column.sample(row))
-            .filter(|sample| {
-                sample.event_time_nanos >= from
-                    && sample.event_time_nanos < to
-                    && sample.sequence_index <= bookmark
-            })
-            .collect::<Vec<_>>();
-        samples.sort_by_key(|sample| (sample.event_time_nanos, sample.sequence_index));
+        let entities = column.entities.pin();
+        let Some(history) = entities.get(&entity) else {
+            return Ok(Vec::new());
+        };
+        let rows = column.rows.pin();
+        let (len, ordered) = history.snapshot();
+        // Ordered histories read only the requested range; samples are cloned only once they
+        // match. Either way the result is sorted by (time, sequence), ties in append order.
+        let start = if ordered {
+            history.first_at_or_after(len, from)
+        } else {
+            0
+        };
+        let mut samples = Vec::new();
+        for index in start..len {
+            let (time, sequence, row) = history.entry(index);
+            if ordered && time >= to {
+                break;
+            }
+            if time >= from
+                && time < to
+                && sequence <= bookmark
+                && let Some(sample) = rows.get(&row)
+            {
+                samples.push(sample.clone());
+            }
+        }
+        if !ordered {
+            samples.sort_by_key(|sample| (sample.event_time_nanos, sample.sequence_index));
+        }
         Ok(samples)
     }
     pub fn compact(&self, now: i64) -> Result<()> {
@@ -621,48 +672,25 @@ impl TemporalStore {
             .ok_or_else(|| Error::internal("rollup column disappeared"))?;
         definition.window.aggregates = definition.aggregates;
         let name = definition.name.clone();
-        let rollup = Arc::new(Rollup {
-            definition,
-            buckets: HashMap::new(),
-        });
-        for sample in column.samples() {
-            rollup.apply(&sample, false)?;
-        }
+        let rollup = Arc::new(Rollup { definition });
         self.state.rollups.pin().insert(name.clone(), rollup);
         column.rollups.pin().insert(name, ());
         Ok(())
     }
+    /// Rollup buckets are computed from canonical samples on every read, so there is nothing
+    /// to rebuild; this only confirms the rollup exists.
     pub fn rebuild_rollup(&self, name: &str) -> Result<()> {
-        let _writer = self
-            .state
-            .writer
-            .lock()
-            .map_err(|_| Error::internal("temporal writer poisoned"))?;
-        let rollup = self
-            .state
-            .rollups
-            .pin()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::new(ErrorCode::IndexUnavailable, "rollup does not exist"))?;
-        // Rebuild each bucket in place; there is no retained second rollup generation.
-        for key in rollup
-            .buckets
-            .pin()
-            .iter()
-            .map(|(key, _)| *key)
-            .collect::<Vec<_>>()
-        {
-            rollup.buckets.pin().remove(&key);
+        if self.state.rollups.pin().contains_key(name) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::IndexUnavailable,
+                "rollup does not exist",
+            ))
         }
-        let d = &rollup.definition;
-        if let Some(column) = self.column(Self::key(d.entity_kind, d.target, d.property)) {
-            for sample in column.samples() {
-                rollup.apply(&sample, false)?;
-            }
-        }
-        Ok(())
     }
+    /// Buckets of one entity overlapping `[from, to)`, in start order. Each bucket aggregates the
+    /// entity's current samples whose window placement falls in it, in append order.
     pub fn rollup_buckets(
         &self,
         name: &str,
@@ -683,22 +711,65 @@ impl TemporalStore {
             .get(name)
             .cloned()
             .ok_or_else(|| Error::new(ErrorCode::IndexUnavailable, "rollup does not exist"))?;
-        let keys = rollup
-            .buckets
-            .pin()
-            .iter()
-            .filter_map(|(key, _)| (key.0 == entity).then_some(*key))
-            .collect::<Vec<_>>();
-        let mut buckets = keys
+        let definition = &rollup.definition;
+        let Some(column) = self.column(Self::key(
+            definition.entity_kind,
+            definition.target,
+            definition.property,
+        )) else {
+            return Ok(Vec::new());
+        };
+        // start -> (end, numeric values in append order)
+        let mut buckets = BTreeMap::<i64, (i64, Vec<f64>)>::new();
+        for row in column.entity_rows(entity) {
+            let Some(sample) = column.sample(row) else {
+                continue;
+            };
+            let number = match sample.value {
+                ScalarValue::Integer(value) => Some(value as f64),
+                ScalarValue::Float(value) => Some(value.into_inner()),
+                _ => None,
+            };
+            let end = sample.event_time_nanos.checked_add(1).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::TemporalRange,
+                    "sample timestamp cannot form a range",
+                )
+            })?;
+            for (start, end) in
+                Self::window_boundaries(sample.event_time_nanos, end, &definition.window)?
+            {
+                let bucket = buckets.entry(start).or_insert_with(|| (end, Vec::new()));
+                bucket.1.extend(number);
+            }
+        }
+        Ok(buckets
             .into_iter()
-            .filter_map(|key| {
-                let bucket = rollup.buckets.pin().get(&key).cloned()?;
-                let value = bucket.value.load();
-                (value.end_nanos > from && value.start_nanos < to).then(|| (**value).clone())
+            .filter(|(start, (end, _))| *end > from && *start < to)
+            .map(|(start, (end, numbers))| {
+                let count = numbers.len() as u64;
+                let sum = (count > 0).then(|| numbers.iter().fold(0.0, |sum, value| sum + value));
+                RollupBucket {
+                    start_nanos: start,
+                    end_nanos: end,
+                    count,
+                    sum,
+                    min: numbers
+                        .iter()
+                        .copied()
+                        .map(OrderedFloat)
+                        .min()
+                        .map(|v| v.into_inner()),
+                    max: numbers
+                        .iter()
+                        .copied()
+                        .map(OrderedFloat)
+                        .max()
+                        .map(|v| v.into_inner()),
+                    avg: sum.map(|sum| sum / count as f64),
+                }
             })
-            .collect::<Vec<_>>();
-        buckets.sort_by_key(|bucket| bucket.start_nanos);
-        Ok(buckets)
+            .collect())
     }
     pub fn rollup_definitions(&self) -> impl Iterator<Item = TemporalRollupDefinition> {
         let mut definitions = self
@@ -984,6 +1055,148 @@ mod tests {
             window: WindowSpec::tumbling(100),
             aggregates: AggregateSet::all(),
         }
+    }
+
+    /// Brute-force reference over every live sample of one entity.
+    fn reference_at(
+        live: &[TemporalSample],
+        when: i64,
+        bookmark: u64,
+    ) -> Option<(i64, u64, ScalarValue)> {
+        live.iter()
+            .filter(|s| s.event_time_nanos <= when && s.sequence_index <= bookmark)
+            .map(|s| (s.event_time_nanos, s.sequence_index, s.value.clone()))
+            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
+    }
+
+    #[test]
+    fn entity_history_reads_match_a_full_scan_in_and_out_of_order() -> Result<()> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..6_u64 {
+            let store = TemporalStore::default();
+            let property = PropertyId(3);
+            store.declare(declaration(property, TemporalType::Integer, 400), 0)?;
+            store.create_rollup(rollup(property))?;
+            let mut now = 0_i64;
+            let mut sequence = 0_u64;
+            for step in 0..600_u64 {
+                // Round 0-2 append in time order; later rounds also append late samples.
+                let late = round >= 3 && next(4) == 0;
+                now += 1 + next(3) as i64;
+                let time = if late { now - next(300) as i64 } else { now };
+                sequence += 1;
+                let entity = 1 + next(3);
+                let _ = store.append(
+                    EntityKind::Node,
+                    7,
+                    sample(
+                        property,
+                        entity,
+                        time,
+                        sequence,
+                        ScalarValue::Integer(step as i64),
+                    ),
+                    now,
+                );
+                if step % 97 == 0 {
+                    for entity in 1..=3 {
+                        let column = store
+                            .column(TemporalStore::key(EntityKind::Node, 7, property))
+                            .ok_or_else(|| Error::internal("column absent"))?;
+                        let live = column
+                            .samples()
+                            .filter(|s| s.entity_id == entity)
+                            .collect::<Vec<_>>();
+                        for _ in 0..40 {
+                            let when = now - next(500) as i64;
+                            let bookmark = sequence.saturating_sub(next(sequence + 1));
+                            let actual = store
+                                .at_time(EntityKind::Node, 7, entity, property, when, bookmark)
+                                .map(|s| (s.event_time_nanos, s.sequence_index, s.value));
+                            assert_eq!(actual, reference_at(&live, when, bookmark));
+                            let from = now - next(500) as i64;
+                            let to = from + 1 + next(300) as i64;
+                            let history = store
+                                .history(EntityKind::Node, 7, entity, property, from, to, bookmark)?
+                                .into_iter()
+                                .map(|s| (s.event_time_nanos, s.sequence_index))
+                                .collect::<Vec<_>>();
+                            let mut expected = live
+                                .iter()
+                                .filter(|s| {
+                                    s.event_time_nanos >= from
+                                        && s.event_time_nanos < to
+                                        && s.sequence_index <= bookmark
+                                })
+                                .map(|s| (s.event_time_nanos, s.sequence_index))
+                                .collect::<Vec<_>>();
+                            expected.sort_unstable();
+                            assert_eq!(history, expected);
+                        }
+                        // Rollups computed on read equal a window over the same live samples.
+                        let mut ordered = live.clone();
+                        ordered.sort_by_key(|s| (s.event_time_nanos, s.sequence_index));
+                        let windowed = TemporalStore::window(
+                            &ordered,
+                            now - 400,
+                            now + 1,
+                            &WindowSpec::tumbling(100),
+                        )?
+                        .into_iter()
+                        .filter(|bucket| bucket.count > 0)
+                        .map(|bucket| (bucket.start_nanos, bucket.count, bucket.min, bucket.max))
+                        .collect::<Vec<_>>();
+                        let rolled = store
+                            .rollup_buckets("hourly", entity, now - 400, now + 1)?
+                            .into_iter()
+                            .filter(|bucket| bucket.count > 0)
+                            .map(|bucket| {
+                                (bucket.start_nanos, bucket.count, bucket.min, bucket.max)
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            rolled, windowed,
+                            "round {round} step {step} entity {entity}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_sample_entity_costs_a_small_block() -> Result<()> {
+        let store = TemporalStore::default();
+        let property = PropertyId(5);
+        store.declare(declaration(property, TemporalType::Integer, 1_000_000), 0)?;
+        for entity in 0..1_000_u64 {
+            store.append(
+                EntityKind::Node,
+                7,
+                sample(property, entity, 10, 1, ScalarValue::Integer(1)),
+                10,
+            )?;
+        }
+        let column = store
+            .column(TemporalStore::key(EntityKind::Node, 7, property))
+            .ok_or_else(|| Error::internal("column absent"))?;
+        let entities = column.entities.pin();
+        for (_, history) in entities.iter() {
+            assert_eq!(history.snapshot().0, 1);
+            assert!(
+                history.entries.len() <= 2,
+                "one sample must not reserve a large block"
+            );
+        }
+        assert!(std::mem::size_of::<EntityHistory>() <= 64);
+        Ok(())
     }
 
     #[test]

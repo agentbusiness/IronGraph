@@ -21,6 +21,10 @@ use super::{
 // earlier when its ordered mutation overlay reaches capacity.
 const MAX_WRITE_BATCH: usize = 8_192;
 const PERSISTENCE_GROUP_INTERVAL: Duration = Duration::from_secs(1);
+/// First automatic retry after a failed persistence batch; doubles per consecutive failure.
+const PERSISTENCE_RETRY_INITIAL: Duration = Duration::from_millis(100);
+/// Ceiling for the automatic persistence retry interval.
+const PERSISTENCE_RETRY_MAXIMUM: Duration = Duration::from_secs(30);
 const PERSISTENCE_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
 
 struct QueuedWrite {
@@ -344,6 +348,7 @@ fn standalone_persistence_loop(
     backend: Arc<dyn MutationStateBackend>,
 ) {
     let mut retained: Option<DirtyRecords> = None;
+    let mut retry_delay = PERSISTENCE_RETRY_INITIAL;
     loop {
         let pending = {
             let mut state = mailbox.state.lock();
@@ -351,18 +356,19 @@ fn standalone_persistence_loop(
                 if state.closing && state.pending.is_none() && retained.is_none() {
                     return;
                 }
-                let retry_allowed = state.error.is_none() || state.force;
+                // While healthy, `deadline` is the coalescing window. After a failure it is the
+                // backoff retry time, armed only while undurable records exist, so an idle store
+                // still sleeps without a timer.
                 let due = state.force
                     || state
                         .deadline
                         .is_some_and(|deadline| Instant::now() >= deadline);
-                if retry_allowed && due && (state.pending.is_some() || retained.is_some()) {
+                if due && (state.pending.is_some() || retained.is_some()) {
                     state.force = false;
                     state.deadline = None;
                     break state.pending.take();
                 }
-                if state.error.is_none()
-                    && state.pending.is_some()
+                if (state.pending.is_some() || retained.is_some())
                     && let Some(deadline) = state.deadline
                 {
                     mailbox.wake.wait_for(
@@ -394,13 +400,20 @@ fn standalone_persistence_loop(
         .unwrap_or_else(|_| Err(Error::internal("persistence backend panicked")));
         if let Err(error) = &result {
             tracing::error!(code = ?error.code, message = %error.message,
-                "background persistence failed; current records retained for explicit flush or close retry; RAM publication continues");
+                retry_in_ms = retry_delay.as_millis() as u64,
+                "background persistence failed; current records retained and retried with backoff; RAM publication continues");
         }
         let mut state = mailbox.state.lock();
         match result {
             Ok(()) => {
                 state.durable = bookmark.index;
                 state.error = None;
+                retry_delay = PERSISTENCE_RETRY_INITIAL;
+                // Records published while the store was failing were not given a coalescing
+                // deadline; arm it now so they persist without waiting for another write.
+                if state.pending.is_some() && state.deadline.is_none() {
+                    state.deadline = Some(Instant::now() + PERSISTENCE_GROUP_INTERVAL);
+                }
                 let waiters = std::mem::take(&mut state.waiters);
                 let durable = state.durable;
                 drop(state);
@@ -421,7 +434,10 @@ fn standalone_persistence_loop(
             Err(error) => {
                 state.error = Some(copy_error(&error));
                 state.force = false;
-                state.deadline = None;
+                // Retry the retained records automatically; a transient IO error must not leave
+                // every later write in RAM only until an explicit flush or shutdown.
+                state.deadline = Some(Instant::now() + retry_delay);
+                retry_delay = retry_delay.saturating_mul(2).min(PERSISTENCE_RETRY_MAXIMUM);
                 let waiters = std::mem::take(&mut state.waiters);
                 let closing = state.closing;
                 drop(state);
@@ -692,6 +708,16 @@ fn copy_error(error: &Error) -> Error {
     }
 }
 
+thread_local! {
+    static WRITER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True on the dedicated ordered-writer thread. Backend write work may run inline there: the
+/// thread is not an async runtime worker, and it does nothing else while a write is in flight.
+pub(crate) fn on_writer_thread() -> bool {
+    WRITER_THREAD.with(std::cell::Cell::get)
+}
+
 /// Exact term/index reserved by the local sequencer for a generated control write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SequencerPosition {
@@ -735,6 +761,7 @@ impl WriteRuntime {
         let writer_worker = match std::thread::Builder::new()
             .name("irongraph-writer".to_owned())
             .spawn(move || {
+                WRITER_THREAD.with(|writer| writer.set(true));
                 standalone_writer_loop(
                     writer_rx,
                     writer_persistence,
@@ -1245,13 +1272,44 @@ mod tests {
         runtime.write(request()).await?;
         assert_eq!(backend.applied.load(Ordering::Acquire), 2);
         assert_eq!(backend.durable.load(Ordering::Acquire), 0);
-        assert!(runtime.persistence.state.lock().deadline.is_none());
-        tokio::time::sleep(PERSISTENCE_GROUP_INTERVAL + Duration::from_millis(25)).await;
-        assert_eq!(backend.persistence_attempts.load(Ordering::Acquire), 1);
         backend.fail.store(false, Ordering::Release);
         runtime.flush_persistence().await?;
         assert_eq!(backend.durable.load(Ordering::Acquire), 2);
         assert_eq!(backend.last_value.load(Ordering::Acquire), 2);
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn persistence_failure_retries_automatically_with_backoff() -> Result<()> {
+        let backend = Arc::new(TestBackend::default());
+        backend.fail.store(true, Ordering::Release);
+        let runtime = start(Arc::clone(&backend)).await?;
+        runtime.write(request()).await?;
+        assert!(runtime.flush_persistence().await.is_err());
+        // A retry is armed while undurable records exist; no explicit flush is needed.
+        assert!(runtime.persistence.state.lock().deadline.is_some());
+        runtime.write(request()).await?;
+        // Retries back off from 100 ms (100, 200, 400 ms ...), so 800 ms covers several
+        // attempts but far fewer than one per coalescing tick would.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let attempts = backend.persistence_attempts.load(Ordering::Acquire);
+        assert!(
+            (3..=5).contains(&attempts),
+            "expected backed-off automatic retries, saw {attempts} attempts"
+        );
+        assert_eq!(backend.durable.load(Ordering::Acquire), 0);
+        // Once the store recovers, the retained records become durable on their own.
+        backend.fail.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.durable.load(Ordering::Acquire) != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::internal("retained records never became durable after recovery"))?;
+        assert_eq!(backend.last_value.load(Ordering::Acquire), 2);
+        assert!(runtime.persistence.state.lock().error.is_none());
         runtime.shutdown().await?;
         Ok(())
     }

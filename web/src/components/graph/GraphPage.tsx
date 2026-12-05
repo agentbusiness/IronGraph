@@ -3,6 +3,8 @@ import type { CompletionSchema, Project, QueryHistoryEntry, QueryResult } from '
 import { columnsToRows, fetchCompletionSchema, fetchSchemaCensus, runQuery, type SchemaCensus } from '../../lib/api';
 import { addQueryHistory, clearQueryHistory, deleteQueryHistory, listQueryHistory, verifyBrowserPersistence } from '../../lib/db';
 import { errorMessage } from '../../lib/format';
+import { isRecord } from '../../lib/guards';
+import { formatTemporalPayload } from '../../lib/temporal';
 import { historyDays } from '../../lib/queryHistory';
 import {
   DEFAULT_GRAPH_QUERY,
@@ -33,6 +35,12 @@ import { Rail, Screen } from '../../design/parts';
  * the two could differ. RFC 4180 quoting: a field containing a quote, a comma or a newline is
  * wrapped, and its quotes doubled.
  */
+/** Dates, times, datetimes, and durations export as the text Cypher writes for them. */
+function temporalText(value: unknown): string | undefined {
+  if (!isRecord(value) || typeof value.__kind !== 'string') return undefined;
+  return formatTemporalPayload(value.__kind, value.value);
+}
+
 function exportRows(result: QueryResult, cypher: string): void {
   const cell = (value: unknown): string => {
     // A graph cell is not always a scalar: a node's properties come back as a map, a collect() as
@@ -45,7 +53,7 @@ function exportRows(result: QueryResult, cypher: string): void {
           ? value
           : typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint'
             ? String(value)
-            : (JSON.stringify(value) ?? '');
+            : (temporalText(value) ?? JSON.stringify(value) ?? '');
     return /[",\n\r]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
   };
   const csv = [
@@ -352,6 +360,9 @@ export function GraphPage({ project, draft, onSidebarClose, onProjectsChanged }:
    * when the canvas restyles, and that must not wipe the answer the reader is still reading.
    */
   const selectedIdRef = useRef<string>(undefined);
+  // One stable handler, so the memoized result view and inspector keep their props across renders.
+  const expandFromView = useCallback((id: string) => void expandNode(id), [expandNode]);
+
   const selectFromCanvas = useCallback((next: GraphSelection | undefined) => {
     if (selectedIdRef.current !== next?.id) {
       setExpandNote(undefined);
@@ -493,7 +504,7 @@ export function GraphPage({ project, draft, onSidebarClose, onProjectsChanged }:
           onViewChange={changeView}
           selection={selection}
           onSelectionChange={selectFromCanvas}
-          onExpandNode={(id) => void expandNode(id)}
+          onExpandNode={expandFromView}
           expandingNodeId={expandingId}
         />
 
@@ -531,7 +542,7 @@ export function GraphPage({ project, draft, onSidebarClose, onProjectsChanged }:
         view={view}
         onViewChange={changeView}
         onSelect={selectFromCanvas}
-        onExpand={(id) => void expandNode(id)}
+        onExpand={expandFromView}
       />
     </Screen>
   );

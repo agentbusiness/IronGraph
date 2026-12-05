@@ -43,8 +43,11 @@ mod parser;
 mod plan_cache;
 mod planner;
 mod procedure;
+#[cfg(feature = "legacy-graph")]
 mod resident;
+#[cfg(feature = "legacy-graph")]
 mod resident_row;
+#[cfg(feature = "legacy-graph")]
 mod resident_variable_path;
 mod value;
 mod view;
@@ -122,7 +125,7 @@ pub use irongraph_types::{
 
 /// Materializes the inactive backend fixture only in legacy qualification tests.
 /// The active query path never calls this function or builds a resident graph.
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-graph"))]
 pub(crate) fn legacy_graph_fixture(
     source: &graph::GraphStore,
 ) -> Result<graph::legacy::GraphStore> {

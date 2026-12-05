@@ -20,6 +20,26 @@ function persistProject(id?: string): void {
   }
 }
 
+/**
+ * The freshly loaded catalogue, reusing the previous objects for projects that did not change.
+ *
+ * Screens key their effects on the selected project. A refresh that rebuilt every object — after
+ * `SHOW PROJECTS` or `CREATE PROJECT` in Query, say — looked like a project switch to them, so the
+ * Query screen cleared the result it had just shown and re-read its schema. Identity now changes
+ * only when the project itself does, and an unchanged catalogue keeps the same array.
+ */
+export function reconcileProjects(previous: Project[], loaded: Project[]): Project[] {
+  const byId = new Map(previous.map((project) => [project.id, project]));
+  let changed = previous.length !== loaded.length;
+  const next = loaded.map((project, index) => {
+    const existing = byId.get(project.id);
+    const reused = existing && existing.name === project.name ? existing : project;
+    if (reused !== previous[index]) changed = true;
+    return reused;
+  });
+  return changed ? next : previous;
+}
+
 export interface ProjectsState {
   projects: Project[];
   selected?: Project;
@@ -45,7 +65,7 @@ export function useProjects(): ProjectsState {
     setLoading(true);
     try {
       const loaded = await fetchProjects(controller.signal);
-      setProjects(loaded);
+      setProjects((previous) => reconcileProjects(previous, loaded));
       setError(undefined);
       setSelectedId((current) => {
         const preferred = preferredName

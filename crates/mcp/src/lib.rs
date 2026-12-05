@@ -46,10 +46,16 @@ pub struct ApiDatabase {
     client: ApiClient,
 }
 
-/// Query adapter for async MCP transports; the blocking client lives only on the request worker.
+/// Query adapter for async MCP transports.
+///
+/// One blocking client is built on the first request worker that needs it and reused for every
+/// later query, keeping its connection pool, TLS session, and parsed identity. A blocking client
+/// must never be dropped on an async runtime thread, so the adapter hands it to a plain thread to
+/// drop when the adapter itself goes away.
 pub struct OnDemandApiDatabase {
     url: String,
     mutual_tls: Option<irongraph_client::MutualTls>,
+    client: std::sync::OnceLock<ApiClient>,
 }
 
 impl OnDemandApiDatabase {
@@ -59,6 +65,7 @@ impl OnDemandApiDatabase {
         Self {
             url: url.into(),
             mutual_tls: None,
+            client: std::sync::OnceLock::new(),
         }
     }
 
@@ -68,16 +75,39 @@ impl OnDemandApiDatabase {
         Self {
             url: url.into(),
             mutual_tls: Some(mutual_tls),
+            client: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn client(&self) -> irongraph_client::Result<&ApiClient> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let built = match &self.mutual_tls {
+            Some(mutual_tls) => ApiClient::with_mtls(&self.url, mutual_tls)?,
+            None => ApiClient::new(&self.url)?,
+        };
+        // A concurrent first request may have won the race; the loser's client is dropped here,
+        // on this blocking worker.
+        Ok(self.client.get_or_init(|| built))
+    }
+}
+
+impl Drop for OnDemandApiDatabase {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            // Dropping a blocking client shuts down its internal runtime, which panics on an
+            // async runtime thread; the adapter itself may be dropped on one.
+            let _ = std::thread::Builder::new()
+                .name("irongraph-mcp-client-drop".into())
+                .spawn(move || drop(client));
         }
     }
 }
 
 impl Database for OnDemandApiDatabase {
     fn query(&self, query: Query) -> irongraph_client::Result<QueryResult> {
-        match &self.mutual_tls {
-            Some(mutual_tls) => ApiClient::with_mtls(&self.url, mutual_tls)?.query(query),
-            None => ApiClient::new(&self.url)?.query(query),
-        }
+        self.client()?.query(query)
     }
 }
 
@@ -213,16 +243,25 @@ impl<D: Database> McpServer<D> {
         let document_id = input
             .document_id
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        // The same property set the console's Documents screen reads and writes, so a document is
+        // one record whichever surface saved it. Timestamps use the console's ISO-8601 form so
+        // ordering by `updated_at` is consistent; omitted optional fields keep their stored value.
         let cypher = format!(
-            "USE {} MERGE (document:Document {{id: $document_id}}) SET document.title = $title, document.body = $body, document.source = $source RETURN document",
+            "USE {} MERGE (document:Document {{document_id: $document_id}}) \
+             ON CREATE SET document.created_at = $now \
+             SET document.title = coalesce($title, document.title), document.body = $body, \
+             document.source = coalesce($source, document.source), document.updated_at = $now \
+             RETURN document",
             cypher_identifier(&input.project)?
         );
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut query = Query::new(cypher);
         query.parameters = BTreeMap::from([
             ("document_id".to_owned(), json!(document_id)),
             ("title".to_owned(), json!(input.title)),
             ("body".to_owned(), json!(input.body)),
             ("source".to_owned(), json!(input.source)),
+            ("now".to_owned(), json!(now)),
         ]);
         self.database
             .query(query)
@@ -891,6 +930,24 @@ mod tests {
         .expect("HTTP MCP response")
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_client_is_reused_and_safe_to_drop_on_an_async_thread() {
+        let database = std::sync::Arc::new(OnDemandApiDatabase::new("http://127.0.0.1:9"));
+        let worker = std::sync::Arc::clone(&database);
+        let reused = tokio::task::spawn_blocking(move || {
+            let first: *const ApiClient = worker.client().expect("client builds");
+            let second: *const ApiClient = worker.client().expect("client reused");
+            first == second
+        })
+        .await
+        .expect("blocking worker");
+        assert!(reused, "every query must reuse the same client");
+        // The last reference is released on an async runtime thread; dropping the blocking
+        // client here directly would panic.
+        drop(database);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
     #[tokio::test]
     async fn http_transport_serves_initialize_and_tools() {
         let app = http_router(FakeDatabase::new());
@@ -1049,7 +1106,26 @@ mod tests {
         assert!(result.is_ok());
         let queries = server.database.queries.lock().expect("queries");
         assert_eq!(queries.len(), 1);
-        assert!(queries[0].cypher.contains("MERGE (document:Document"));
+        assert!(
+            queries[0]
+                .cypher
+                .contains("MERGE (document:Document {document_id: $document_id})")
+        );
+        // The console lists documents by these properties; MCP writes the same set.
+        for property in [
+            "document.created_at",
+            "document.updated_at",
+            "document.title",
+            "document.body",
+        ] {
+            assert!(queries[0].cypher.contains(property), "missing {property}");
+        }
+        assert!(irongraph_cypher::parse(&queries[0].cypher).is_ok());
+        let now = queries[0].parameters["now"].as_str().expect("timestamp");
+        assert!(
+            now.ends_with('Z') && now.len() == "2024-01-01T00:00:00.000Z".len(),
+            "{now}"
+        );
         assert_eq!(queries[0].parameters["body"], json!("Keep this"));
         assert!(!queries[0].cypher.contains("Keep this"));
         assert!(!queries[0].cypher.contains("embedding"));

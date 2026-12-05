@@ -145,6 +145,16 @@ fn direct_scalar_count_matches_generic_batches_and_stream_failures() -> Result<(
     let owners = Arc::strong_count(&payload);
     let mut query = context(&graph);
     let view = GraphReadView::new(&graph);
+    let plan = PhysicalPlan {
+        project: None,
+        read_layers: crate::graph::LayerMask::ALL,
+        write_layer: Layer::Observed,
+        at_time: None,
+        operators: Vec::new(),
+        unions: Vec::new(),
+        read_only: true,
+        dependencies: Vec::new(),
+    };
     for batch_rows in [0, 1, 3] {
         query.max_batch_rows = batch_rows;
         for count in [0, 2, i64::MAX as u64] {
@@ -164,13 +174,14 @@ fn direct_scalar_count_matches_generic_batches_and_stream_failures() -> Result<(
                 None,
             )?;
             assert_eq!(
-                emit_scalar_count(count, name, &query, None)?.result,
+                emit_scalar_count(count, name, &plan, &query, None)?.result,
                 expected
             );
             let mut items = Vec::new();
             let output = emit_scalar_count(
                 count,
                 name,
+                &plan,
                 &query,
                 Some(&mut |item| {
                     items.push(item);
@@ -190,7 +201,7 @@ fn direct_scalar_count_matches_generic_batches_and_stream_failures() -> Result<(
         }
     }
     assert_eq!(
-        emit_scalar_count(i64::MAX as u64 + 1, "count", &query, None)
+        emit_scalar_count(i64::MAX as u64 + 1, "count", &plan, &query, None)
             .unwrap_err()
             .code,
         ErrorCode::ResultBudgetExceeded
@@ -200,6 +211,7 @@ fn direct_scalar_count_matches_generic_batches_and_stream_failures() -> Result<(
         let error = emit_scalar_count(
             2,
             "count",
+            &plan,
             &query,
             Some(&mut |_| {
                 calls += 1;

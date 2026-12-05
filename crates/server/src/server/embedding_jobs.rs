@@ -50,6 +50,10 @@ pub(super) struct EmbeddingWork {
     pub encoder: Arc<dyn TextEmbedding>,
     pub chunks: Vec<SemanticTextChunk>,
     pub is_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The owner revision to encode and publish at when it is newer than the scheduled job's.
+    /// A write can advance an owner's revision without recording new pending work; embedding at
+    /// the current revision keeps such an owner from being dropped. `None` uses the scheduled job.
+    pub job: Option<EmbeddingJob>,
 }
 
 /// A cursor owns only its iteration position and canonical shared handles, never all owner text.
@@ -73,9 +77,19 @@ pub(super) struct EmbeddingCallbacks {
     pub failed: Arc<ReportFailure>,
 }
 
-/// Pulls one owner from canonical recovery or durable pending-owner records.
-pub(super) type NextCommittedOwner =
-    dyn Fn(&CancellationToken) -> Result<Option<EmbeddingJob>> + Send + Sync;
+/// Pulls up to the given number of owners from canonical recovery or durable pending-owner
+/// records. Each call first settles every owner the previous call returned, so the worker must
+/// finish (publish, fail, or discard) a whole batch before asking for the next. An empty batch
+/// ends the pass.
+pub(super) type NextCommittedOwners =
+    dyn Fn(&CancellationToken, usize) -> Result<Vec<EmbeddingJob>> + Send + Sync;
+
+/// Owners gathered per worker pass. Their windows share encoder batches, so a graph of short
+/// owners no longer runs one forward per owner; publication stays per owner, each under its own
+/// revision fence.
+const OWNER_BATCH: usize = 32;
+/// Encoder rows per call, as before batching across owners.
+const WINDOW_BATCH: usize = 16;
 
 pub(super) struct DurableEmbeddingWorker {
     cancellation: CancellationToken,
@@ -92,7 +106,7 @@ impl Drop for DurableEmbeddingWorker {
 }
 
 impl DurableEmbeddingWorker {
-    pub fn start(next: Arc<NextCommittedOwner>, callbacks: EmbeddingCallbacks) -> Result<Self> {
+    pub fn start(next: Arc<NextCommittedOwners>, callbacks: EmbeddingCallbacks) -> Result<Self> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::internal("embedding worker requires an async runtime"))?;
         let cancellation = CancellationToken::new();
@@ -116,15 +130,18 @@ impl DurableEmbeddingWorker {
                 worker_idle.store(false, Ordering::Release);
                 let source = Arc::clone(&next);
                 let token = cancel.clone();
-                let next = tokio::task::spawn_blocking(move || source(&token)).await;
+                let next =
+                    tokio::task::spawn_blocking(move || source(&token, OWNER_BATCH)).await;
                 match next {
-                    Ok(Ok(Some(job))) => {
-                        if !process_job(job, Arc::clone(&callbacks), 16, cancel.clone()).await {
+                    Ok(Ok(jobs)) if !jobs.is_empty() => {
+                        if !process_jobs(jobs, Arc::clone(&callbacks), WINDOW_BATCH, cancel.clone())
+                            .await
+                        {
                             if cancel.is_cancelled() { break; }
                             pass_failed = true;
                         }
                     }
-                    Ok(Ok(None)) => {
+                    Ok(Ok(_)) => {
                         // Failed work remains in the durable cursor. Retry only after visiting
                         // the rest of this pass, retaining no owner queue or source-text copy.
                         if pass_failed {
@@ -194,8 +211,10 @@ impl DurableEmbeddingWorker {
     }
 }
 
-async fn process_job(
-    job: EmbeddingJob,
+/// Runs one batch in a single blocking call. Returns false when any owner failed; failures are
+/// reported per owner through `failed`, and cancellation counts as success.
+async fn process_jobs(
+    jobs: Vec<EmbeddingJob>,
     callbacks: Arc<EmbeddingCallbacks>,
     batch_size: usize,
     cancellation: CancellationToken,
@@ -203,40 +222,251 @@ async fn process_job(
     if cancellation.is_cancelled() {
         return true;
     }
-    let cb = Arc::clone(&callbacks);
     let cancel = cancellation.clone();
-    let execution = tokio::task::spawn_blocking(move || {
-        let result = (|| {
-            let Some(work) = (cb.load)(job, &cancel)? else {
-                return Ok(false);
-            };
-            let obsolete = || {
-                cancel.is_cancelled() || work.is_current.as_ref().is_some_and(|current| !current())
-            };
-            let vectors = encode(&work, job, batch_size, &obsolete)?;
-            if obsolete() {
-                return Err(cancelled());
-            }
-            (cb.publish)(job, vectors, &cancel)
-        })();
-        if let Err(error) = &result
-            && error.code != ErrorCode::Cancelled
-            && !cancel.is_cancelled()
-        {
-            (cb.failed)(job, error);
-        }
-        result
-    })
-    .await;
+    let execution =
+        tokio::task::spawn_blocking(move || run_jobs(&jobs, &callbacks, batch_size, &cancel)).await;
     match execution {
         Err(error) => {
             tracing::error!(%error, "embedding CPU worker terminated unexpectedly");
             cancellation.cancel();
             false
         }
-        Ok(Ok(_)) => true,
-        Ok(Err(error)) if error.code == ErrorCode::Cancelled => true,
-        Ok(Err(_)) => false,
+        Ok(succeeded) => succeeded,
+    }
+}
+
+/// Reports a failure against the scheduled job, which identifies its durable record. Returns
+/// whether the owner still counts as successful (a cancellation does).
+fn settle_failure(
+    callbacks: &EmbeddingCallbacks,
+    job: EmbeddingJob,
+    error: &Error,
+    cancel: &CancellationToken,
+) -> bool {
+    if error.code == ErrorCode::Cancelled || cancel.is_cancelled() {
+        return true;
+    }
+    (callbacks.failed)(job, error);
+    false
+}
+
+/// One loaded owner: the scheduled job (for failure reports), its work, its encoder windows,
+/// and its planned chunks with window ranges into `windows`.
+struct PlannedOwner {
+    job: EmbeddingJob,
+    work: EmbeddingWork,
+    windows: Vec<String>,
+    chunks: Vec<PlannedChunk>,
+}
+
+impl PlannedOwner {
+    fn obsolete(&self, cancel: &CancellationToken) -> bool {
+        cancel.is_cancelled()
+            || self
+                .work
+                .is_current
+                .as_ref()
+                .is_some_and(|current| !current())
+    }
+}
+
+enum PlannedChunk {
+    Remove(PropertyId),
+    Spans(PropertyId, std::ops::Range<usize>),
+}
+
+fn run_jobs(
+    jobs: &[EmbeddingJob],
+    callbacks: &EmbeddingCallbacks,
+    batch_size: usize,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut succeeded = true;
+    let mut loaded = Vec::with_capacity(jobs.len());
+    for &job in jobs {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        match (callbacks.load)(job, cancel) {
+            Ok(Some(work)) => loaded.push((job, work)),
+            Ok(None) => {}
+            Err(error) => succeeded &= settle_failure(callbacks, job, &error, cancel),
+        }
+    }
+    let mut loaded = loaded.into_iter().peekable();
+    while let Some((job, work)) = loaded.next() {
+        // Owners that share one encoder share its batches; production has exactly one encoder.
+        let encoder = Arc::clone(&work.encoder);
+        let mut group = vec![(job, work)];
+        while let Some((job, work)) =
+            loaded.next_if(|(_, work)| Arc::ptr_eq(&work.encoder, &encoder))
+        {
+            group.push((job, work));
+        }
+        succeeded &= run_group(&encoder, group, callbacks, batch_size, cancel);
+        if cancel.is_cancelled() {
+            return true;
+        }
+    }
+    succeeded
+}
+
+fn run_group(
+    encoder: &Arc<dyn TextEmbedding>,
+    group: Vec<(EmbeddingJob, EmbeddingWork)>,
+    callbacks: &EmbeddingCallbacks,
+    batch_size: usize,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut succeeded = true;
+    let shape = match OutputShape::new(encoder.as_ref()) {
+        Ok(shape) => shape,
+        Err(error) => {
+            for (job, _) in &group {
+                succeeded &= settle_failure(callbacks, *job, &error, cancel);
+            }
+            return succeeded;
+        }
+    };
+    let mut planned = Vec::with_capacity(group.len());
+    for (job, work) in group {
+        let mut windows = Vec::new();
+        match plan_owner(&work, &mut windows) {
+            Ok(chunks) => planned.push(PlannedOwner {
+                job,
+                work,
+                windows,
+                chunks,
+            }),
+            Err(error) => succeeded &= settle_failure(callbacks, job, &error, cancel),
+        }
+    }
+    let vectors = loop {
+        // Stale owners drop out before inference, and inference stops as soon as any owner in
+        // the batch goes stale, so superseded text is never encoded to completion. Only stale
+        // owners leave, so the retry makes progress.
+        planned.retain(|owner| !owner.obsolete(cancel));
+        if planned.is_empty() || cancel.is_cancelled() {
+            return succeeded;
+        }
+        let any_obsolete = || planned.iter().any(|owner| owner.obsolete(cancel));
+        match encode_owners(
+            encoder.as_ref(),
+            &planned,
+            batch_size,
+            &shape,
+            &any_obsolete,
+        ) {
+            Ok(vectors) => break vectors,
+            Err(error) if error.code == ErrorCode::Cancelled => {
+                if cancel.is_cancelled() || !any_obsolete() {
+                    // Cancelled with no stale owner to remove: discard, as a cancelled encode
+                    // always has.
+                    return succeeded;
+                }
+            }
+            Err(error) if planned.len() == 1 => {
+                return succeeded & settle_failure(callbacks, planned[0].job, &error, cancel);
+            }
+            Err(_) => {
+                // One owner's text can fail the shared batch. Encode each owner alone so only
+                // the owner that actually fails is reported and retried.
+                for owner in planned {
+                    succeeded &=
+                        run_owner_alone(owner.job, &owner.work, callbacks, batch_size, cancel);
+                }
+                return succeeded;
+            }
+        }
+    };
+    for (owner, vectors) in planned.iter().zip(vectors) {
+        if owner.obsolete(cancel) {
+            // Stale or cancelled: discard without publishing, as a cancelled encode would.
+            continue;
+        }
+        let effective = owner.work.job.unwrap_or(owner.job);
+        let is_obsolete = || owner.obsolete(cancel);
+        let result = finish_owner(&owner.chunks, effective, &vectors, &shape, &is_obsolete)
+            .and_then(|mutations| {
+                if owner.obsolete(cancel) {
+                    return Err(cancelled());
+                }
+                (callbacks.publish)(effective, mutations, cancel)
+            });
+        if let Err(error) = result {
+            succeeded &= settle_failure(callbacks, owner.job, &error, cancel);
+        }
+    }
+    succeeded
+}
+
+/// Encodes every owner's windows in shared bounded batches and returns each owner's vectors.
+/// A batch inside one owner borrows its windows; only a batch spanning owners copies them.
+fn encode_owners(
+    encoder: &dyn TextEmbedding,
+    owners: &[PlannedOwner],
+    batch_size: usize,
+    shape: &OutputShape,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Vec<Vec<f32>>>> {
+    if batch_size == 0 {
+        return Err(Error::internal(
+            "embedding inference batch must be nonempty",
+        ));
+    }
+    let mut output: Vec<Vec<Vec<f32>>> = owners
+        .iter()
+        .map(|owner| Vec::with_capacity(owner.windows.len()))
+        .collect();
+    let positions = owners
+        .iter()
+        .enumerate()
+        .flat_map(|(owner, planned)| (0..planned.windows.len()).map(move |window| (owner, window)))
+        .collect::<Vec<_>>();
+    for batch in positions.chunks(batch_size) {
+        let (first_owner, first_window) = batch[0];
+        let single_owner = batch.iter().all(|(owner, _)| *owner == first_owner);
+        let copied;
+        let texts: &[String] = if single_owner {
+            &owners[first_owner].windows[first_window..first_window + batch.len()]
+        } else {
+            copied = batch
+                .iter()
+                .map(|(owner, window)| owners[*owner].windows[*window].clone())
+                .collect::<Vec<_>>();
+            &copied
+        };
+        for (vector, (owner, _)) in
+            encode_windows(encoder, texts, texts.len(), shape, is_cancelled)?
+                .into_iter()
+                .zip(batch)
+        {
+            output[*owner].push(vector);
+        }
+    }
+    Ok(output)
+}
+
+/// The single-owner path: plan, encode, finish and publish one owner.
+fn run_owner_alone(
+    job: EmbeddingJob,
+    work: &EmbeddingWork,
+    callbacks: &EmbeddingCallbacks,
+    batch_size: usize,
+    cancel: &CancellationToken,
+) -> bool {
+    let effective = work.job.unwrap_or(job);
+    let obsolete =
+        || cancel.is_cancelled() || work.is_current.as_ref().is_some_and(|current| !current());
+    let result = encode(work, effective, batch_size, &obsolete).and_then(|vectors| {
+        if obsolete() {
+            return Err(cancelled());
+        }
+        (callbacks.publish)(effective, vectors, cancel)
+    });
+    match result {
+        Ok(_) => true,
+        Err(error) => settle_failure(callbacks, job, &error, cancel),
     }
 }
 
@@ -244,6 +474,152 @@ fn cancelled() -> Error {
     Error::new(ErrorCode::Cancelled, "embedding work was cancelled")
 }
 
+/// The active profile's output contract, validated once per group of owners.
+struct OutputShape {
+    dimension: usize,
+    normalized: bool,
+    quantizer: crate::graph::VectorIndex,
+}
+
+impl OutputShape {
+    fn new(encoder: &dyn TextEmbedding) -> Result<Self> {
+        let profile = encoder.profile();
+        profile.validate()?;
+        let dimension = usize::try_from(profile.dimension)
+            .map_err(|_| Error::internal("embedding dimension exceeds process range"))?;
+        Ok(Self {
+            dimension,
+            normalized: profile.normalized,
+            quantizer: crate::graph::VectorIndex::new_with_dtype(
+                dimension,
+                profile.similarity,
+                profile.dtype,
+            )?,
+        })
+    }
+}
+
+/// Splits each chunk into encoder windows, appended to `windows`.
+fn plan_owner(work: &EmbeddingWork, windows: &mut Vec<String>) -> Result<Vec<PlannedChunk>> {
+    let mut chunks = Vec::with_capacity(work.chunks.len());
+    for chunk in &work.chunks {
+        // An empty text has no meaning to embed. The encoder rejects it, and treating that as a
+        // failure would retry the same owner forever; it carries no vector, like a missing value.
+        let Some(text) = chunk.text.as_ref().filter(|text| !text.is_empty()) else {
+            chunks.push(PlannedChunk::Remove(chunk.property));
+            continue;
+        };
+        let start = windows.len();
+        windows.extend(work.encoder.index_windows(text)?);
+        if windows.len() == start {
+            windows.push(text.to_string());
+        }
+        chunks.push(PlannedChunk::Spans(chunk.property, start..windows.len()));
+    }
+    Ok(chunks)
+}
+
+/// Encodes windows in bounded batches and checks the output shape of every call.
+fn encode_windows(
+    encoder: &dyn TextEmbedding,
+    windows: &[String],
+    batch_size: usize,
+    shape: &OutputShape,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Vec<f32>>> {
+    if batch_size == 0 {
+        return Err(Error::internal(
+            "embedding inference batch must be nonempty",
+        ));
+    }
+    let mut vectors = Vec::with_capacity(windows.len());
+    for batch in windows.chunks(batch_size) {
+        if is_cancelled() {
+            return Err(cancelled());
+        }
+        let encoded = encoder.embed_batch_cancellable(batch, is_cancelled)?;
+        if encoded.len() != batch.len()
+            || encoded.iter().any(|vector| vector.len() != shape.dimension)
+        {
+            return Err(Error::new(
+                ErrorCode::EmbeddingProfileMismatch,
+                "embedding output shape differs from active profile",
+            ));
+        }
+        vectors.extend(encoded);
+    }
+    Ok(vectors)
+}
+
+/// Turns one owner's encoded windows into its vector mutations.
+fn finish_owner(
+    chunks: &[PlannedChunk],
+    job: EmbeddingJob,
+    vectors: &[Vec<f32>],
+    shape: &OutputShape,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<ResolvedVectorMutation>> {
+    let mut mutations = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let (property, windows) = match chunk {
+            PlannedChunk::Remove(property) => {
+                mutations.push(ResolvedVectorMutation::Remove {
+                    property: *property,
+                    entity_id: job.owner.entity_id,
+                    revision: job.revision,
+                });
+                continue;
+            }
+            PlannedChunk::Spans(property, windows) => (*property, windows.clone()),
+        };
+        // Keep each window's meaning. These vectors belong to the original owner/property;
+        // they neither create graph records nor require a second summary inference pass.
+        let mut coordinates = Vec::with_capacity(windows.len());
+        for vector in &vectors[windows] {
+            if is_cancelled() {
+                return Err(cancelled());
+            }
+            if vector.iter().any(|value| !value.is_finite()) {
+                return Err(Error::new(
+                    ErrorCode::EmbeddingProfileMismatch,
+                    "embedding output contains a non-finite coordinate",
+                ));
+            }
+            if shape.normalized {
+                let norm = vector
+                    .iter()
+                    .map(|value| f64::from(*value).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if norm == 0.0 {
+                    return Err(Error::new(
+                        ErrorCode::EmbeddingProfileMismatch,
+                        "normalized embedding output has zero norm",
+                    ));
+                }
+                let normalized = vector
+                    .iter()
+                    .map(|value| (f64::from(*value) / norm) as f32)
+                    .collect::<Vec<_>>();
+                coordinates.push(shape.quantizer.quantize(&normalized)?);
+            } else {
+                coordinates.push(shape.quantizer.quantize(vector)?);
+            }
+        }
+        // A one-window owner also uses the span format. Besides retaining its exact vector,
+        // this marks generated data as using span semantics, so recovery can distinguish it
+        // from older averaged vectors without re-encoding current owners on every restart.
+        mutations.push(ResolvedVectorMutation::UpsertSpans {
+            property,
+            entity_id: job.owner.entity_id,
+            coordinates,
+            revision: job.revision,
+        });
+    }
+    Ok(mutations)
+}
+
+/// Encodes one owner on its own: plan, encode in bounded batches, finish.
 fn encode(
     work: &EmbeddingWork,
     job: EmbeddingJob,
@@ -255,86 +631,17 @@ fn encode(
             "embedding inference batch must be nonempty",
         ));
     }
-    let profile = work.encoder.profile();
-    profile.validate()?;
-    let dimension = usize::try_from(profile.dimension)
-        .map_err(|_| Error::internal("embedding dimension exceeds process range"))?;
-    let quantizer =
-        crate::graph::VectorIndex::new_with_dtype(dimension, profile.similarity, profile.dtype)?;
-    let mut mutations = Vec::with_capacity(work.chunks.len());
-    for chunk in &work.chunks {
-        if is_cancelled() {
-            return Err(cancelled());
-        }
-        let Some(text) = chunk.text.as_ref() else {
-            mutations.push(ResolvedVectorMutation::Remove {
-                property: chunk.property,
-                entity_id: job.owner.entity_id,
-                revision: job.revision,
-            });
-            continue;
-        };
-        let mut windows = work.encoder.index_windows(text)?;
-        if windows.is_empty() {
-            windows.push(text.to_string());
-        }
-        // Keep each window's meaning. These vectors belong to the original owner/property;
-        // they neither create graph records nor require a second summary inference pass.
-        // Only one owner's derived output is retained until its revision-fenced publication.
-        let mut coordinates = Vec::with_capacity(windows.len());
-        for batch in windows.chunks(batch_size) {
-            if is_cancelled() {
-                return Err(cancelled());
-            }
-            let encoded = work.encoder.embed_batch_cancellable(batch, is_cancelled)?;
-            if encoded.len() != batch.len()
-                || encoded.iter().any(|vector| vector.len() != dimension)
-            {
-                return Err(Error::new(
-                    ErrorCode::EmbeddingProfileMismatch,
-                    "embedding output shape differs from active profile",
-                ));
-            }
-            for mut vector in encoded {
-                if is_cancelled() {
-                    return Err(cancelled());
-                }
-                if vector.iter().any(|value| !value.is_finite()) {
-                    return Err(Error::new(
-                        ErrorCode::EmbeddingProfileMismatch,
-                        "embedding output contains a non-finite coordinate",
-                    ));
-                }
-                if profile.normalized {
-                    let norm = vector
-                        .iter()
-                        .map(|value| f64::from(*value).powi(2))
-                        .sum::<f64>()
-                        .sqrt();
-                    if norm == 0.0 {
-                        return Err(Error::new(
-                            ErrorCode::EmbeddingProfileMismatch,
-                            "normalized embedding output has zero norm",
-                        ));
-                    }
-                    for value in &mut vector {
-                        *value = (f64::from(*value) / norm) as f32;
-                    }
-                }
-                coordinates.push(quantizer.quantize(&vector)?);
-            }
-        }
-        // A one-window owner also uses the span format. Besides retaining its exact vector,
-        // this marks generated data as using span semantics, so recovery can distinguish it
-        // from older averaged vectors without re-encoding current owners on every restart.
-        mutations.push(ResolvedVectorMutation::UpsertSpans {
-            property: chunk.property,
-            entity_id: job.owner.entity_id,
-            coordinates,
-            revision: job.revision,
-        });
-    }
-    Ok(mutations)
+    let shape = OutputShape::new(work.encoder.as_ref())?;
+    let mut windows = Vec::new();
+    let chunks = plan_owner(work, &mut windows)?;
+    let vectors = encode_windows(
+        work.encoder.as_ref(),
+        &windows,
+        batch_size,
+        &shape,
+        is_cancelled,
+    )?;
+    finish_owner(&chunks, job, &vectors, &shape, is_cancelled)
 }
 
 #[cfg(test)]
@@ -423,10 +730,162 @@ mod tests {
         .map_err(|_| Error::internal("test worker progress timed out"))
     }
 
+    /// Callbacks over fixed per-owner texts that record what each owner published.
+    fn batch_callbacks(
+        encoder: Arc<dyn TextEmbedding>,
+        texts: std::collections::BTreeMap<u64, &'static str>,
+        stale: Option<u64>,
+        published: Arc<parking_lot::Mutex<Vec<(u64, Vec<ResolvedVectorMutation>)>>>,
+        failed: Arc<parking_lot::Mutex<Vec<u64>>>,
+    ) -> Arc<EmbeddingCallbacks> {
+        Arc::new(EmbeddingCallbacks {
+            load: Arc::new(move |job, _| {
+                let owner = job.owner.entity_id;
+                Ok(Some(EmbeddingWork {
+                    job: None,
+                    encoder: Arc::clone(&encoder),
+                    chunks: vec![SemanticTextChunk {
+                        property: PropertyId(1),
+                        text: texts.get(&owner).map(|text| Arc::from(*text)),
+                    }],
+                    is_current: (stale == Some(owner))
+                        .then(|| Arc::new(|| false) as Arc<dyn Fn() -> bool + Send + Sync>),
+                }))
+            }),
+            publish: Arc::new(move |job, output, _| {
+                published.lock().push((job.owner.entity_id, output));
+                Ok(true)
+            }),
+            failed: Arc::new(move |job, _| failed.lock().push(job.owner.entity_id)),
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn owners_share_encoder_batches_and_publish_only_their_own_vectors() -> Result<()> {
+        let encoder = Arc::new(Encoder::new(false)?);
+        let project = ProjectId::random();
+        let texts = std::collections::BTreeMap::from([
+            (1, "head"),
+            (2, "tail"),
+            (3, "head|tail"),
+            (4, "tail"),
+            (5, "head"),
+        ]);
+        let published = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let failed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let callbacks = batch_callbacks(
+            encoder.clone(),
+            texts.clone(),
+            None,
+            published.clone(),
+            failed.clone(),
+        );
+        let jobs = (1..=5).map(|id| job(project, id, 9)).collect::<Vec<_>>();
+        assert!(process_jobs(jobs.clone(), callbacks, 16, CancellationToken::new()).await);
+        // Six windows from five owners: one encoder call instead of five.
+        assert_eq!(encoder.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(encoder.largest_batch.load(Ordering::Relaxed), 6);
+        assert!(failed.lock().is_empty());
+        // Each owner publishes exactly what encoding it alone produces.
+        let mut published = std::mem::take(&mut *published.lock());
+        published.sort_by_key(|(owner, _)| *owner);
+        assert_eq!(published.len(), 5);
+        for (owner, output) in published {
+            let work = EmbeddingWork {
+                job: None,
+                is_current: None,
+                encoder: encoder.clone(),
+                chunks: vec![SemanticTextChunk {
+                    property: PropertyId(1),
+                    text: Some(Arc::from(texts[&owner])),
+                }],
+            };
+            assert_eq!(
+                output,
+                encode(&work, job(project, owner, 9), 16, &|| false)?
+            );
+        }
+        Ok(())
+    }
+
+    struct FailingEncoder(Encoder);
+    impl TextEmbedding for FailingEncoder {
+        fn profile(&self) -> &EmbeddingProfile {
+            self.0.profile()
+        }
+        fn embed(&self, text: &str) -> Result<Vec<f32>> {
+            self.0.embed(text)
+        }
+        fn index_windows(&self, text: &str) -> Result<Vec<String>> {
+            self.0.index_windows(text)
+        }
+        fn embed_batch_cancellable(
+            &self,
+            texts: &[String],
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<Vec<Vec<f32>>> {
+            if texts.iter().any(|text| text == "poison") {
+                return Err(Error::internal("encoder rejected this text"));
+            }
+            self.0.embed_batch_cancellable(texts, cancel)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_failing_owner_does_not_fail_the_rest_of_its_batch() -> Result<()> {
+        let encoder: Arc<dyn TextEmbedding> = Arc::new(FailingEncoder(Encoder::new(false)?));
+        let project = ProjectId::random();
+        let texts = std::collections::BTreeMap::from([(1, "head"), (2, "poison"), (3, "tail")]);
+        let published = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let failed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let callbacks = batch_callbacks(encoder, texts, None, published.clone(), failed.clone());
+        let jobs = (1..=3).map(|id| job(project, id, 4)).collect::<Vec<_>>();
+        assert!(!process_jobs(jobs, callbacks, 16, CancellationToken::new()).await);
+        assert_eq!(*failed.lock(), vec![2]);
+        let mut owners = published
+            .lock()
+            .iter()
+            .map(|(owner, _)| *owner)
+            .collect::<Vec<_>>();
+        owners.sort_unstable();
+        assert_eq!(owners, vec![1, 3]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_owner_leaves_its_batch_without_publishing_or_failing() -> Result<()> {
+        let encoder = Arc::new(Encoder::new(false)?);
+        let project = ProjectId::random();
+        let texts = std::collections::BTreeMap::from([(1, "head"), (2, "tail"), (3, "head")]);
+        let published = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let failed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let callbacks = batch_callbacks(
+            encoder.clone(),
+            texts,
+            Some(2),
+            published.clone(),
+            failed.clone(),
+        );
+        let jobs = (1..=3).map(|id| job(project, id, 4)).collect::<Vec<_>>();
+        assert!(process_jobs(jobs, callbacks, 16, CancellationToken::new()).await);
+        assert!(failed.lock().is_empty());
+        let mut owners = published
+            .lock()
+            .iter()
+            .map(|(owner, _)| *owner)
+            .collect::<Vec<_>>();
+        owners.sort_unstable();
+        assert_eq!(owners, vec![1, 3]);
+        // The stale owner's text never reached the encoder.
+        assert_eq!(encoder.largest_batch.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
     #[test]
     fn encoding_covers_complete_windows_in_bounded_batches_and_emits_removals() -> Result<()> {
         let encoder = Arc::new(Encoder::new(false)?);
         let work = EmbeddingWork {
+            job: None,
             is_current: None,
             encoder: encoder.clone(),
             chunks: vec![
@@ -470,10 +929,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_text_carries_no_vector_instead_of_failing_every_pass() -> Result<()> {
+        let encoder = Arc::new(Encoder::new(false)?);
+        let work = EmbeddingWork {
+            job: None,
+            is_current: None,
+            encoder: encoder.clone(),
+            chunks: vec![SemanticTextChunk {
+                property: PropertyId(3),
+                text: Some(Arc::from("")),
+            }],
+        };
+        let output = encode(&work, job(ProjectId::random(), 5, 9), 16, &|| false)?;
+        assert_eq!(
+            output,
+            vec![ResolvedVectorMutation::Remove {
+                property: PropertyId(3),
+                entity_id: 5,
+                revision: 9
+            }]
+        );
+        // The encoder rejects empty input, so it must never be asked to embed it.
+        assert_eq!(encoder.calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
     fn retrieval_span_single_window_preserves_owner_revision_without_summary_inference()
     -> Result<()> {
         let encoder = Arc::new(Encoder::new(false)?);
         let work = EmbeddingWork {
+            job: None,
             encoder: encoder.clone(),
             chunks: vec![SemanticTextChunk {
                 property: PropertyId(9),
@@ -506,6 +992,7 @@ mod tests {
         let source: Arc<str> = text.into();
         let original = Arc::clone(&source);
         let work = EmbeddingWork {
+            job: None,
             encoder: encoder.clone(),
             chunks: vec![SemanticTextChunk {
                 property: PropertyId(1),
@@ -546,6 +1033,7 @@ mod tests {
     fn retrieval_span_cancellation_between_batches_discards_partial_owner() -> Result<()> {
         let encoder = Arc::new(Encoder::new(false)?);
         let work = EmbeddingWork {
+            job: None,
             encoder: encoder.clone(),
             chunks: vec![SemanticTextChunk {
                 property: PropertyId(1),
@@ -605,6 +1093,7 @@ mod tests {
     #[test]
     fn retrieval_span_rejects_an_encoder_that_drops_a_window() -> Result<()> {
         let work = EmbeddingWork {
+            job: None,
             encoder: Arc::new(MissingBatchEncoder(Encoder::new(false)?.profile)),
             chunks: vec![SemanticTextChunk {
                 property: PropertyId(1),
@@ -636,6 +1125,7 @@ mod tests {
             vec![0.0, 0.0],
         ] {
             let work = EmbeddingWork {
+                job: None,
                 encoder: Arc::new(InvalidEncoder {
                     profile: profile.clone(),
                     vector,
@@ -652,6 +1142,7 @@ mod tests {
             assert_eq!(error.code, ErrorCode::EmbeddingProfileMismatch);
         }
         let work = EmbeddingWork {
+            job: None,
             encoder: Arc::new(InvalidEncoder {
                 profile: profile.clone(),
                 vector: vec![3.0, 4.0],
@@ -689,6 +1180,7 @@ mod tests {
             load: Arc::new(move |_, _| {
                 let current = Arc::clone(&loaded_current);
                 Ok(Some(EmbeddingWork {
+                    job: None,
                     encoder: loaded_encoder.clone(),
                     chunks: vec![SemanticTextChunk {
                         property: PropertyId(1),
@@ -705,8 +1197,8 @@ mod tests {
                 failure_count.fetch_add(1, Ordering::Relaxed);
             }),
         });
-        let task = tokio::spawn(process_job(
-            job(ProjectId::random(), 7, 11),
+        let task = tokio::spawn(process_jobs(
+            vec![job(ProjectId::random(), 7, 11)],
             callbacks,
             1,
             CancellationToken::new(),
@@ -737,6 +1229,7 @@ mod tests {
             load: Arc::new(move |_, _| {
                 load_count.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(EmbeddingWork {
+                    job: None,
                     encoder: loaded_encoder.clone(),
                     chunks: vec![SemanticTextChunk {
                         property: PropertyId(1),
@@ -763,8 +1256,16 @@ mod tests {
         });
         let pending = job(ProjectId::random(), 7, 11);
         // A failed attempt yields to the cursor; retry reloads the complete owner later.
-        assert!(!process_job(pending, callbacks.clone(), 1, CancellationToken::new()).await);
-        assert!(process_job(pending, callbacks, 1, CancellationToken::new()).await);
+        assert!(
+            !process_jobs(
+                vec![pending],
+                callbacks.clone(),
+                1,
+                CancellationToken::new()
+            )
+            .await
+        );
+        assert!(process_jobs(vec![pending], callbacks, 1, CancellationToken::new()).await);
         assert_eq!(loads.load(Ordering::Relaxed), 2);
         assert_eq!(published.load(Ordering::Relaxed), 2);
         assert_eq!(failures.load(Ordering::Relaxed), 1);
@@ -788,18 +1289,20 @@ mod tests {
         let load_count = loaded.clone();
         let project = ProjectId::random();
         let worker = DurableEmbeddingWorker::start(
-            Arc::new(move |cancel| {
+            Arc::new(move |cancel, _| {
                 if source_reads.fetch_add(1, Ordering::AcqRel) == 0 {
                     source_entered.store(true, Ordering::Release);
                     while !source_release.load(Ordering::Acquire) && !cancel.is_cancelled() {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     // Return the empty result observed before the racing commit.
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 Ok(source_pending
                     .swap(false, Ordering::AcqRel)
-                    .then_some(job(project, 7, 1)))
+                    .then_some(job(project, 7, 1))
+                    .into_iter()
+                    .collect())
             }),
             EmbeddingCallbacks {
                 load: Arc::new(move |_, _| {
@@ -834,11 +1337,14 @@ mod tests {
         let load_release = release.clone();
         let project = ProjectId::random();
         let worker = DurableEmbeddingWorker::start(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 // The second owner sorts before the cursor, so it appears only after
                 // the empty result resets the source's scan position.
                 let pass = source_reads.fetch_add(1, Ordering::AcqRel);
-                Ok(matches!(pass, 0 | 2).then_some(job(project, pass as u64 + 1, 1)))
+                Ok(matches!(pass, 0 | 2)
+                    .then_some(job(project, pass as u64 + 1, 1))
+                    .into_iter()
+                    .collect())
             }),
             EmbeddingCallbacks {
                 load: Arc::new(move |_, cancel| {
@@ -872,13 +1378,14 @@ mod tests {
         let published = Arc::new(AtomicUsize::new(0));
         let publish_count = published.clone();
         let worker = DurableEmbeddingWorker::start(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 let index = source.fetch_add(1, Ordering::Relaxed);
-                Ok(Some(job(project, index as u64 + 1, 1)))
+                Ok(vec![job(project, index as u64 + 1, 1)])
             }),
             EmbeddingCallbacks {
                 load: Arc::new(move |_, _| {
                     Ok(Some(EmbeddingWork {
+                        job: None,
                         encoder: load_encoder.clone(),
                         chunks: vec![SemanticTextChunk {
                             property: PropertyId(1),

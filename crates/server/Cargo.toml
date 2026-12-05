@@ -10,7 +10,7 @@ default = ["accelerator"]
 # The write path applies directly to one local backend.
 accelerator = ["dep:candle-core", "irongraph-embedding/accelerator", "irongraph-graph/accelerator", "irongraph-gpu/accelerator"]
 metal = ["accelerator"]
-legacy-graph = ["accelerator", "irongraph-gpu/legacy-graph"]
+legacy-graph = ["accelerator", "irongraph-cypher/legacy-graph", "irongraph-gpu/legacy-graph"]
 cuda = ["accelerator", "candle-core/cuda", "irongraph-gpu/cuda"]
 
 [dependencies]

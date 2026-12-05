@@ -453,12 +453,45 @@ impl EmbeddedCore {
     }
 }
 
+/// Cancels in-flight operations of one embedded database without access to the database.
+#[derive(Clone)]
+pub struct OperationCanceller {
+    operations: std::sync::Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl OperationCanceller {
+    /// Returns false if the operation has not started or has already completed.
+    pub fn cancel(&self, operation_id: &str) -> bool {
+        let operations = self
+            .operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(token) = operations.get(operation_id) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels every operation that is running now.
+    pub fn cancel_all(&self) {
+        let operations = self
+            .operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for token in operations.values() {
+            token.cancel();
+        }
+    }
+}
+
 /// Synchronous in-process database suitable for Rust, Python, and Node host runtimes.
 pub struct EmbeddedDatabase {
     runtime: tokio::runtime::Runtime,
     core: Option<EmbeddedCore>,
     options: EmbeddedOptions,
-    operations: Mutex<HashMap<String, CancellationToken>>,
+    operations: std::sync::Arc<Mutex<HashMap<String, CancellationToken>>>,
     next_operation: std::sync::atomic::AtomicU64,
     async_workers: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -484,7 +517,7 @@ impl EmbeddedDatabase {
             runtime,
             core: Some(core),
             options,
-            operations: Mutex::new(HashMap::new()),
+            operations: std::sync::Arc::new(Mutex::new(HashMap::new())),
             next_operation: std::sync::atomic::AtomicU64::new(0),
             async_workers,
         })
@@ -548,15 +581,17 @@ impl EmbeddedDatabase {
 
     /// Returns false if the operation has not started or has already completed.
     pub fn cancel(&self, operation_id: &str) -> bool {
-        let operations = self
-            .operations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(token) = operations.get(operation_id) {
-            token.cancel();
-            true
-        } else {
-            false
+        self.canceller().cancel(operation_id)
+    }
+
+    /// A handle that cancels this database's operations without borrowing the database.
+    ///
+    /// Host adapters keep it outside the lock that guards the database, so a cancel — or a close
+    /// that must stop running work first — never waits behind the operation it is stopping.
+    #[must_use]
+    pub fn canceller(&self) -> OperationCanceller {
+        OperationCanceller {
+            operations: std::sync::Arc::clone(&self.operations),
         }
     }
 

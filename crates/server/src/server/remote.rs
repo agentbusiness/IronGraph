@@ -85,6 +85,10 @@ impl AsyncWrite for RemoteIo {
     }
 }
 
+/// Time an unauthenticated peer has to finish the TLS handshake. This bounds connection setup
+/// before any credential is known; it never limits an authenticated operation.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub(super) struct AuthenticatedTlsListener {
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -122,8 +126,11 @@ impl AuthenticatedTlsListener {
                             let database = self.database.clone();
                             let protocol = self.protocol;
                             self.handshakes.spawn(async move {
-                                let stream = acceptor.accept(stream)
+                                // An unauthenticated peer must not hold a descriptor and task
+                                // indefinitely by stalling the handshake.
+                                let stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream))
                                     .await
+                                    .map_err(|_| Error::new(ErrorCode::AuthenticationFailed, "TLS handshake did not complete in time"))?
                                     .map_err(|error| Error::new(ErrorCode::AuthenticationFailed, error.to_string()))?;
                                 let certificate = stream
                                     .get_ref()
@@ -147,8 +154,7 @@ impl AuthenticatedTlsListener {
                             });
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "remote listener accept failed");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            crate::protocol::pause_after_accept_error("remote", &error).await;
                         }
                     }
                 }
@@ -283,11 +289,9 @@ async fn remote_query(
         }
     };
     let (sender, body) = ndjson_channel::<QueryStreamEvent>(8);
-    let close_monitor = sender.clone();
-    tokio::spawn(async move {
-        close_monitor.closed().await;
-        cancellation.cancel();
-    });
+    // The body owns the disconnect hook. A sender clone held for close monitoring would keep the
+    // channel open after the producer finishes, so the response would never reach end of stream.
+    let body = body.cancel_on_drop(cancellation);
     tokio::task::spawn_blocking(move || {
         if let Err(error) = executor.execute(request, &mut |event| sender.blocking_send(event)) {
             let _ = sender.blocking_send(QueryStreamEvent::Error {
@@ -341,7 +345,15 @@ impl ScopedQueryExecutor {
         })
     }
 
-    fn scope(&self, mut request: QueryRequest) -> Result<QueryRequest> {
+    fn scope(&self, request: QueryRequest) -> Result<QueryRequest> {
+        self.scope_parsed(request).map(|(request, _)| request)
+    }
+
+    /// Authorizes a request and returns its parse, so the autocommit path does not parse again.
+    fn scope_parsed(
+        &self,
+        mut request: QueryRequest,
+    ) -> Result<(QueryRequest, crate::cypher::Query)> {
         if request
             .project_id
             .is_some_and(|project| project != self.project)
@@ -370,7 +382,7 @@ impl ScopedQueryExecutor {
             )?;
         }
         request.project_id = Some(self.project);
-        Ok(request)
+        Ok((request, parsed))
     }
 
     fn reauthenticate(&self) -> Result<()> {
@@ -434,7 +446,9 @@ impl QueryExecutor for ScopedQueryExecutor {
         request: QueryRequest,
         emit: &mut dyn FnMut(QueryStreamEvent) -> Result<()>,
     ) -> Result<()> {
-        self.database.execute(self.scope(request)?, emit)
+        let (request, parsed) = self.scope_parsed(request)?;
+        self.database
+            .execute_with_statistics(request, Some(parsed), emit)
     }
 
     fn begin(
@@ -978,6 +992,106 @@ mod tests {
                 .map_err(|error| Error::internal(error.to_string()))?;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_query_response_reaches_end_of_stream() -> Result<()> {
+        let (_directory, database) = test_database()?;
+        let project = ProjectId::random();
+        let fingerprint = [7_u8; 32];
+        database.security_view()?.client_credentials().register(
+            crate::engine::CredentialRecord {
+                credential_id: crate::types::CredentialId(7),
+                certificate_fingerprint: fingerprint,
+                project_id: project,
+                protocols: ProtocolScope::QUERY_HTTP,
+                operations: OperationScope::READ,
+                layers: LayerScope::all(),
+                expires_at_millis: i64::MAX,
+                revoked_at_index: None,
+            },
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        let application = remote_query_application(database)?;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "project_id": project,
+            "query": "MATCH (n) RETURN count(n) AS c",
+        }))
+        .map_err(|error| Error::internal(error.to_string()))?;
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/query")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .map_err(|error| Error::internal(error.to_string()))?;
+        request.extensions_mut().insert(ConnectInfo(RemotePeer {
+            _address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            certificate_fingerprint: fingerprint,
+            project,
+            connection_id: ConnectionId::new(),
+        }));
+        let response = application
+            .oneshot(request)
+            .await
+            .map_err(|error| Error::internal(error.to_string()))?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .map_err(|_| Error::internal("remote query response never reached end of stream"))?
+        .map_err(|error| Error::internal(error.to_string()))?;
+        assert!(
+            bytes.ends_with(b"\n"),
+            "response must contain NDJSON events"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_tls_handshakes_are_closed() -> Result<()> {
+        use tokio::io::AsyncReadExt as _;
+        let (_directory, database) = test_database()?;
+        let listener = AuthenticatedTlsListener::bind(
+            "127.0.0.1:0"
+                .parse()
+                .map_err(|error: std::net::AddrParseError| Error::internal(error.to_string()))?,
+            test_server_tls()?,
+            database,
+            ProtocolScope::BOLT,
+        )
+        .await;
+        let mut listener = match listener {
+            Ok(listener) => listener,
+            Err(error)
+                if error.code == ErrorCode::Io
+                    && (error.message.contains("Operation not permitted")
+                        || error.message.contains("Permission denied")) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let address = listener.listener.local_addr()?;
+        let accept = tokio::spawn(async move { listener.accept_authenticated().await });
+        // The peer connects and never sends a ClientHello.
+        let mut stalled = TcpStream::connect(address).await?;
+        let mut buffer = [0_u8; 16];
+        let read = tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(5),
+            stalled.read(&mut buffer),
+        )
+        .await
+        .map_err(|_| Error::internal("stalled handshake was never closed"))?;
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "server must close a stalled handshake, read {read:?}"
+        );
+        assert!(!accept.is_finished());
+        accept.abort();
         Ok(())
     }
 

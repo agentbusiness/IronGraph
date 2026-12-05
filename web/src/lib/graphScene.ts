@@ -280,6 +280,16 @@ export function buildScene(nodes: GraphNode[], edges: GraphEdge[], previous?: No
   return { display, analysis };
 }
 
+/**
+ * The largest value, never below `floor`. A loop rather than `Math.max(...values)`: spreading one
+ * argument per node exceeds the engine's argument limit on large scenes and throws.
+ */
+export function largest(values: Iterable<number>, floor: number): number {
+  let maximum = floor;
+  for (const value of values) if (value > maximum) maximum = value;
+  return maximum;
+}
+
 function emptyAnalytics(display: SceneGraph): Analytics {
   const degreeOf = new Map<string, number>();
   display.forEachNode((id) => degreeOf.set(id, display.degree(id)));
@@ -289,7 +299,7 @@ function emptyAnalytics(display: SceneGraph): Analytics {
     modularity: 0,
     degreeOf,
     pagerankOf: new Map(display.nodes().map((id) => [id, 0])),
-    maxDegree: Math.max(1, ...degreeOf.values()),
+    maxDegree: largest(degreeOf.values(), 1),
     maxPagerank: 1,
     maxBetweenness: 1,
   };
@@ -322,7 +332,7 @@ export function runAnalytics(scene: Scene, options: AnalyticsOptions): Analytics
   if (options.includePagerank && display.size > 0) {
     const ranks = pagerank(display, { getEdgeWeight: 'weight' });
     Object.entries(ranks).forEach(([id, rank]) => analytics.pagerankOf.set(id, rank));
-    analytics.maxPagerank = Math.max(Number.EPSILON, ...analytics.pagerankOf.values());
+    analytics.maxPagerank = largest(analytics.pagerankOf.values(), Number.EPSILON);
   }
 
   if (options.includeBetweenness && analysis.order <= GRAPH_SCENE_LIMITS.betweennessMaxNodes && analysis.size > 0) {
@@ -330,7 +340,7 @@ export function runAnalytics(scene: Scene, options: AnalyticsOptions): Analytics
     const betweennessOf = new Map<string, number>();
     Object.entries(scores).forEach(([id, score]) => betweennessOf.set(id, score));
     analytics.betweennessOf = betweennessOf;
-    analytics.maxBetweenness = Math.max(Number.EPSILON, ...betweennessOf.values());
+    analytics.maxBetweenness = largest(betweennessOf.values(), Number.EPSILON);
   }
 
   return analytics;

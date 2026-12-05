@@ -33,11 +33,11 @@ const LAYERS: usize = 3;
 mod persistence;
 pub use persistence::GraphPersistenceSelection;
 
-/// Fixed-radix directory: readers use `OnceLock::get`, never `get_or_init`.
+/// Fixed-radix directory over pages `P`: readers use `OnceLock::get`, never `get_or_init`.
 /// Directory metadata survives until project deletion; payload cells release removed values.
-struct Directory<T> {
-    children: OnceLock<Box<[OnceLock<Directory<T>>; SEGMENT]>>,
-    page: OnceLock<Box<[OnceLock<T>; SEGMENT]>>,
+struct Directory<P> {
+    children: OnceLock<Box<[OnceLock<Directory<P>>; SEGMENT]>>,
+    page: OnceLock<Box<P>>,
 }
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ impl Drop for AllocationAccount {
     }
 }
 
-impl<T> Default for Directory<T> {
+impl<P> Default for Directory<P> {
     fn default() -> Self {
         Self {
             children: OnceLock::new(),
@@ -70,9 +70,9 @@ impl<T> Default for Directory<T> {
     }
 }
 
-impl<T> Directory<T> {
+impl<P> Directory<P> {
     #[inline(always)]
-    fn borrow_page(&self, page: usize) -> Option<&[OnceLock<T>; SEGMENT]> {
+    fn borrow_page(&self, page: usize) -> Option<&P> {
         let mut branch = self;
         for shift in [16, 8, 0] {
             branch = branch.children.get()?[(page >> shift) & 255].get()?;
@@ -80,30 +80,58 @@ impl<T> Directory<T> {
         branch.page.get().map(Box::as_ref)
     }
 
-    fn page(&self, page: usize, account: &AllocationAccount) -> &[OnceLock<T>; SEGMENT] {
+    fn page(&self, page: usize, account: &AllocationAccount, make: impl FnOnce() -> Box<P>) -> &P {
         let mut branch = self;
         for shift in [16, 8, 0] {
             let children = branch.children.get_or_init(|| {
                 let values = Box::new(std::array::from_fn(|_| OnceLock::new()));
-                account.add(size_of::<[OnceLock<Directory<T>>; SEGMENT]>());
+                account.add(size_of::<[OnceLock<Directory<P>>; SEGMENT]>());
                 values
             });
             let slot = &children[(page >> shift) & 255];
             branch = slot.get_or_init(Self::default);
         }
         branch.page.get_or_init(|| {
-            let values = Box::new(std::array::from_fn(|_| OnceLock::new()));
-            account.add(size_of::<[OnceLock<T>; SEGMENT]>());
-            values
+            account.add(size_of::<P>());
+            make()
         })
     }
 }
 
+/// Cells per lazily allocated sub-page of a [`Segments`] page.
+const SUB_PAGE: usize = 16;
+type SubPage<T> = [OnceLock<T>; SUB_PAGE];
+/// A page of sub-pages: a sparse column, such as a property set on a few nodes of every
+/// range, allocates only the 16-cell runs it touches instead of 256 cells per touched range.
+type CellPage<T> = [OnceLock<Box<SubPage<T>>>; SEGMENT / SUB_PAGE];
+
+/// Column of individually initialized cells, for values that are not plain atomics.
 #[derive(Default)]
 pub(crate) struct Segments<T> {
-    directory: Directory<T>,
+    directory: Directory<CellPage<T>>,
     len: AtomicUsize,
     allocations: AllocationAccount,
+}
+
+fn empty_cells<T>() -> Box<CellPage<T>> {
+    Box::new(std::array::from_fn(|_| OnceLock::new()))
+}
+
+#[inline(always)]
+fn page_cell<T>(page: &CellPage<T>, offset: usize) -> Option<&T> {
+    page[offset / SUB_PAGE].get()?[offset % SUB_PAGE].get()
+}
+
+fn page_slot<'a, T>(
+    page: &'a CellPage<T>,
+    offset: usize,
+    account: &AllocationAccount,
+) -> &'a OnceLock<T> {
+    let sub = page[offset / SUB_PAGE].get_or_init(|| {
+        account.add(size_of::<SubPage<T>>());
+        Box::new(std::array::from_fn(|_| OnceLock::new()))
+    });
+    &sub[offset % SUB_PAGE]
 }
 
 impl<T> Segments<T> {
@@ -127,8 +155,10 @@ impl<T> Segments<T> {
         if row >= NONE as usize {
             return Err(budget("canonical row space exhausted"));
         }
-        let page = self.directory.page(row / SEGMENT, &self.allocations);
-        let value = page[row % SEGMENT].get_or_init(make);
+        let page = self
+            .directory
+            .page(row / SEGMENT, &self.allocations, empty_cells);
+        let value = page_slot(page, row % SEGMENT, &self.allocations).get_or_init(make);
         self.len.fetch_max(row + 1, Ordering::Release);
         Ok(value)
     }
@@ -137,17 +167,82 @@ impl<T> Segments<T> {
         if row >= self.len() {
             return None;
         }
-        self.directory.borrow_page(row / SEGMENT)?[row % SEGMENT].get()
+        page_cell(self.directory.borrow_page(row / SEGMENT)?, row % SEGMENT)
     }
     pub(crate) fn push(&self, value: T) -> Result<usize> {
         let row = self.len();
         if row >= NONE as usize {
             return Err(budget("canonical row space exhausted"));
         }
-        let page = self.directory.page(row / SEGMENT, &self.allocations);
-        page[row % SEGMENT]
+        let page = self
+            .directory
+            .page(row / SEGMENT, &self.allocations, empty_cells);
+        page_slot(page, row % SEGMENT, &self.allocations)
             .set(value)
             .map_err(|_| Error::internal("unordered canonical writers"))?;
+        self.len.store(row + 1, Ordering::Release);
+        Ok(row)
+    }
+}
+
+/// A plain atomic that starts at zero.
+pub(crate) trait ZeroAtomic: Sized {
+    fn zero() -> Self;
+    /// Stores `value`'s contents into this cell.
+    fn store_from(&self, value: Self);
+}
+macro_rules! zero_atomic {
+    ($($atomic:ty => $zero:expr),* $(,)?) => {$(
+        impl ZeroAtomic for $atomic {
+            fn zero() -> Self {
+                <$atomic>::new($zero)
+            }
+            fn store_from(&self, value: Self) {
+                self.store(value.into_inner(), Ordering::Release);
+            }
+        }
+    )*};
+}
+zero_atomic!(AtomicU64 => 0, AtomicU32 => 0, AtomicBool => false);
+
+/// Column of plain atomics, appended in row order.
+///
+/// Pages are zeroed atomics with no per-cell initialization flag: the published `len` alone says
+/// which rows exist, which halves an `AtomicU64` cell and shrinks an `AtomicBool` cell eightfold
+/// compared with a `OnceLock` cell. A row's value is stored before `len` publishes it.
+#[derive(Default)]
+pub(crate) struct AtomicColumn<A> {
+    directory: Directory<[A; SEGMENT]>,
+    len: AtomicUsize,
+    allocations: AllocationAccount,
+}
+
+impl<A: ZeroAtomic> AtomicColumn<A> {
+    pub(crate) fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+    fn allocated_bytes(&self) -> usize {
+        size_of::<Self>() + self.allocations.bytes.load(Ordering::Relaxed)
+    }
+    #[inline(always)]
+    pub(crate) fn get(&self, row: usize) -> Option<&A> {
+        if row >= self.len() {
+            return None;
+        }
+        self.directory
+            .borrow_page(row / SEGMENT)
+            .map(|page| &page[row % SEGMENT])
+    }
+    /// Appends the next row.
+    pub(crate) fn push(&self, value: A) -> Result<usize> {
+        let row = self.len();
+        if row >= NONE as usize {
+            return Err(budget("canonical row space exhausted"));
+        }
+        let page = self.directory.page(row / SEGMENT, &self.allocations, || {
+            Box::new(std::array::from_fn(|_| A::zero()))
+        });
+        page[row % SEGMENT].store_from(value);
         self.len.store(row + 1, Ordering::Release);
         Ok(row)
     }
@@ -160,7 +255,7 @@ fn missing(message: &'static str) -> Error {
     Error::new(ErrorCode::QueryType, message)
 }
 #[inline(always)]
-fn load(column: &Segments<AtomicU64>, row: u32) -> u64 {
+fn load(column: &AtomicColumn<AtomicU64>, row: u32) -> u64 {
     column
         .get(row as usize)
         .map_or(0, |cell| cell.load(Ordering::Acquire))
@@ -965,14 +1060,14 @@ impl Counts {
 /// Free ordinal metadata is mutated only by the externally ordered writer.
 pub(crate) struct FreeSlots {
     head: AtomicU32,
-    links: Segments<AtomicU32>,
+    links: AtomicColumn<AtomicU32>,
     available: AtomicUsize,
 }
 impl Default for FreeSlots {
     fn default() -> Self {
         Self {
             head: AtomicU32::new(NONE),
-            links: Segments::default(),
+            links: AtomicColumn::default(),
             available: AtomicUsize::new(0),
         }
     }
@@ -1002,7 +1097,7 @@ impl FreeSlots {
         }
     }
 }
-fn publish_atomic(column: &Segments<AtomicU64>, row: u32, value: u64) -> Result<()> {
+fn publish_atomic(column: &AtomicColumn<AtomicU64>, row: u32, value: u64) -> Result<()> {
     if let Some(cell) = column.get(row as usize) {
         cell.store(value, Ordering::Release);
     } else {
@@ -1010,7 +1105,7 @@ fn publish_atomic(column: &Segments<AtomicU64>, row: u32, value: u64) -> Result<
     }
     Ok(())
 }
-fn publish_active(column: &Segments<AtomicBool>, row: u32, value: bool) -> Result<()> {
+fn publish_active(column: &AtomicColumn<AtomicBool>, row: u32, value: bool) -> Result<()> {
     if let Some(cell) = column.get(row as usize) {
         cell.store(value, Ordering::Release);
     } else {
@@ -1018,6 +1113,67 @@ fn publish_active(column: &Segments<AtomicBool>, row: u32, value: bool) -> Resul
     }
     Ok(())
 }
+/// Upper bound on head restarts for one adjacency walk. A restart only happens when a writer
+/// recycles a slot of this very list while the walk is reading it; the bound keeps a reader from
+/// chasing an unbounded stream of such writes.
+const MAX_ADJACENCY_RESTARTS: u32 = 1_024;
+
+/// Position of a lock-free walk over one adjacency list.
+///
+/// Lists are singly linked from the newest relationship to the oldest, so allocation stamps
+/// strictly descend along `next` links. A deleted relationship keeps its link until its slot is
+/// recycled, and recycling publishes a new, larger stamp before it rewrites any other field. A
+/// walk that sees a stamp which does not descend, or a stamp that changed while it read the slot,
+/// restarts from the head and skips every entry at or above the lowest stamp it already passed.
+/// It therefore neither repeats nor loses a relationship that existed for the whole walk.
+struct AdjacencyCursor {
+    previous: u64,
+    resume_below: Option<u64>,
+    restarts: u32,
+}
+
+impl AdjacencyCursor {
+    const fn new() -> Self {
+        Self {
+            previous: u64::MAX,
+            resume_below: None,
+            restarts: 0,
+        }
+    }
+
+    const fn descends_to(&self, stamp: u64) -> bool {
+        stamp < self.previous
+    }
+
+    /// False for entries already emitted before a restart.
+    fn should_emit(&mut self, stamp: u64) -> bool {
+        match self.resume_below {
+            Some(bound) if stamp >= bound => false,
+            Some(_) => {
+                self.resume_below = None;
+                true
+            }
+            None => true,
+        }
+    }
+
+    const fn advance(&mut self, stamp: u64) {
+        self.previous = stamp;
+    }
+
+    /// Returns the head to resume from, or `None` once the restart bound is exhausted.
+    fn restart(&mut self, head: u64) -> Option<u64> {
+        if self.restarts == MAX_ADJACENCY_RESTARTS {
+            return None;
+        }
+        self.restarts += 1;
+        let passed = self.previous;
+        self.resume_below = Some(self.resume_below.map_or(passed, |bound| bound.min(passed)));
+        self.previous = u64::MAX;
+        Some(head)
+    }
+}
+
 fn next_stamp(counter: &AtomicU64) -> Result<u64> {
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -1032,37 +1188,40 @@ struct GraphInner {
     next_node_id: AtomicU64,
     next_edge_id: AtomicU64,
     node_lookup: HashMap<u64, u32>,
-    node_ids: Segments<AtomicU64>,
-    node_layers: Segments<AtomicU64>,
-    node_revisions: Segments<AtomicU64>,
-    node_active: Segments<AtomicBool>,
-    node_stamps: Segments<AtomicU64>,
+    node_ids: AtomicColumn<AtomicU64>,
+    node_layers: AtomicColumn<AtomicU64>,
+    node_revisions: AtomicColumn<AtomicU64>,
+    node_active: AtomicColumn<AtomicBool>,
+    node_stamps: AtomicColumn<AtomicU64>,
     node_writers: Segments<Mutex<()>>,
     node_clock: AtomicU64,
     node_free: FreeSlots,
     labels: Segments<LabelsCell>,
     label_bytes: Arc<AtomicUsize>,
-    outgoing: Segments<AtomicU64>,
-    incoming: Segments<AtomicU64>,
+    outgoing: AtomicColumn<AtomicU64>,
+    incoming: AtomicColumn<AtomicU64>,
     node_properties: Properties,
     edge_lookup: HashMap<u64, u32>,
-    edge_ids: Segments<AtomicU64>,
-    edge_sources: Segments<AtomicU64>,
-    edge_targets: Segments<AtomicU64>,
-    edge_types: Segments<AtomicU64>,
-    edge_layers: Segments<AtomicU64>,
-    edge_revisions: Segments<AtomicU64>,
-    edge_active: Segments<AtomicBool>,
-    edge_stamps: Segments<AtomicU64>,
+    edge_ids: AtomicColumn<AtomicU64>,
+    edge_sources: AtomicColumn<AtomicU64>,
+    edge_targets: AtomicColumn<AtomicU64>,
+    edge_types: AtomicColumn<AtomicU64>,
+    edge_layers: AtomicColumn<AtomicU64>,
+    edge_revisions: AtomicColumn<AtomicU64>,
+    edge_active: AtomicColumn<AtomicBool>,
+    edge_stamps: AtomicColumn<AtomicU64>,
     edge_writers: Segments<Mutex<()>>,
     edge_clock: AtomicU64,
     recovery_rejected: AtomicUsize,
     edge_free: FreeSlots,
-    next_out: Segments<AtomicU64>,
-    next_in: Segments<AtomicU64>,
+    next_out: AtomicColumn<AtomicU64>,
+    next_in: AtomicColumn<AtomicU64>,
     edge_properties: Properties,
     node_counts: Arc<Counts>,
     edge_counts: Arc<Counts>,
+    /// Active node rows per label, so a label scan visits that label's rows only. Maintained
+    /// with every label change; scans still re-check each row's labels and layer.
+    label_rows: crate::index::Postings<u64>,
 }
 
 /// Clone means shared ownership of this exact store. It never constructs a working copy.
@@ -1159,7 +1318,7 @@ impl NodePropertyReader<'_> {
             let count = (end - base).min(SEGMENT);
             for offset in start.saturating_sub(base)..count {
                 let value = page
-                    .and_then(|page| page[offset].get())
+                    .and_then(|page| page_cell(page, offset))
                     .and_then(PropertyCell::get_integer);
                 if value.is_none_or(|value| value == operand) {
                     visit((base + offset) as u32)?;
@@ -1450,15 +1609,31 @@ impl GraphStore {
     pub fn edges(&self) -> impl Iterator<Item = EdgeView<'_>> {
         (0..self.edge_slot_count()).filter_map(|row| self.edge_dense(row as u32))
     }
+    /// Active nodes in dense order, optionally of one label. A labelled scan reads that label's
+    /// rows rather than every slot; each row is re-checked, so the result equals the full scan.
     pub fn scan_nodes(
         &self,
         label: Option<LabelId>,
         mask: LayerMask,
-    ) -> impl Iterator<Item = NodeView<'_>> {
-        self.nodes().filter(move |node| {
-            mask.contains_layer(node.layer())
-                && label.is_none_or(|label| node.labels().contains(&label))
-        })
+    ) -> Box<dyn Iterator<Item = NodeView<'_>> + '_> {
+        match label {
+            None => Box::new(
+                self.nodes()
+                    .filter(move |node| mask.contains_layer(node.layer())),
+            ),
+            Some(label) => Box::new(
+                self.label_rows(label)
+                    .into_iter()
+                    .filter_map(|row| self.node_dense(row))
+                    .filter(move |node| {
+                        mask.contains_layer(node.layer()) && node.labels().contains(&label)
+                    }),
+            ),
+        }
+    }
+    /// Dense rows currently carrying `label`, ascending.
+    pub fn label_rows(&self, label: LabelId) -> roaring::RoaringBitmap {
+        self.0.label_rows.rows(&label.0).unwrap_or_default()
     }
     fn forward(&self, revision: u64) -> Result<()> {
         if revision < self.revision() {
@@ -1570,6 +1745,7 @@ impl GraphStore {
             self.0.node_counts.adjust(input.layer, None, true);
             for label in input.labels {
                 self.0.node_counts.adjust(input.layer, Some(label.0), true);
+                self.0.label_rows.insert(label.0, row);
             }
         }
         self.0.revision.fetch_max(input.revision, Ordering::AcqRel);
@@ -1824,9 +2000,11 @@ impl GraphStore {
             self.0
                 .node_counts
                 .adjust(node.layer(), Some(label.0), false);
+            self.0.label_rows.remove(&label.0, node.dense);
         }
         for label in next.iter().filter(|label| !old.contains(label)) {
             self.0.node_counts.adjust(node.layer(), Some(label.0), true);
+            self.0.label_rows.insert(label.0, node.dense);
         }
         if let Some(cell) = self.0.labels.get(node.dense as usize) {
             cell.store(next, &self.0.label_bytes);
@@ -1894,6 +2072,7 @@ impl GraphStore {
         self.0.node_counts.adjust(layer, None, false);
         for label in labels.iter() {
             self.0.node_counts.adjust(layer, Some(label.0), false);
+            self.0.label_rows.remove(&label.0, row);
         }
         if let Some(cell) = self.0.node_revisions.get(row as usize) {
             cell.store(revision, Ordering::Release);
@@ -2377,8 +2556,13 @@ impl GraphStore {
                     active,
                     stamp_cell,
                 };
-                if !edge.current() || !node.current() || !neighbor.current() {
+                if !node.current() {
                     return false;
+                }
+                // A relationship or neighbor deleted mid-walk is skipped; older relationships
+                // further down the list are still visited.
+                if !edge.current() || !neighbor.current() {
+                    return true;
                 }
                 match visit(edge, neighbor) {
                     Ok(()) => true,
@@ -2408,15 +2592,38 @@ impl GraphStore {
         } else {
             &self.0.next_in
         };
-        let mut previous_stamp = u64::MAX;
+        let heads = if outgoing {
+            &self.0.outgoing
+        } else {
+            &self.0.incoming
+        };
+        let mut cursor = AdjacencyCursor::new();
         // Pages have stable addresses. Borrow only those addresses; reload every field
         // and lifetime fence even when the next relationship occupies the same page.
         let mut pages = None;
         let mut borrowed_page = usize::MAX;
+        // Rows below every read column's published length; refreshed only when a token passes it.
+        let mut published = 0_usize;
         while token != NO_EDGE && node.current() {
             let Ok(dense) = u32::try_from(token) else {
                 break;
             };
+            if dense as usize >= published {
+                published = [
+                    self.0.edge_stamps.len(),
+                    self.0.edge_active.len(),
+                    self.0.edge_sources.len(),
+                    self.0.edge_targets.len(),
+                    self.0.edge_layers.len(),
+                    links.len(),
+                ]
+                .into_iter()
+                .min()
+                .unwrap_or(0);
+                if dense as usize >= published {
+                    break;
+                }
+            }
             let page_index = dense as usize / SEGMENT;
             if borrowed_page != page_index {
                 pages = (|| {
@@ -2435,28 +2642,26 @@ impl GraphStore {
                 break;
             };
             let offset = dense as usize % SEGMENT;
-            let (
-                Some(stamp_cell),
-                Some(active),
-                Some(source),
-                Some(target),
-                Some(edge_layer),
-                Some(next),
-            ) = (
-                stamps[offset].get(),
-                actives[offset].get(),
-                sources[offset].get(),
-                targets[offset].get(),
-                layers[offset].get(),
-                nexts[offset].get(),
-            )
-            else {
-                break;
-            };
+            let (stamp_cell, active, source, target, edge_layer, next) = (
+                &stamps[offset],
+                &actives[offset],
+                &sources[offset],
+                &targets[offset],
+                &layers[offset],
+                &nexts[offset],
+            );
             let stamp = stamp_cell.load(Ordering::Acquire);
-            if stamp >= previous_stamp || !active.load(Ordering::Acquire) {
-                break;
+            if !cursor.descends_to(stamp) {
+                // The slot was recycled into a newer relationship after we read its link.
+                match cursor.restart(Self::adjacency_head(heads, node)) {
+                    Some(head) => {
+                        token = head;
+                        continue;
+                    }
+                    None => break,
+                }
             }
+            let was_active = active.load(Ordering::Acquire);
             let Ok(source) = u32::try_from(source.load(Ordering::Acquire)) else {
                 break;
             };
@@ -2468,27 +2673,43 @@ impl GraphStore {
             } else {
                 (target, source)
             };
-            if owner != node.dense() {
-                break;
-            }
-            let Some(other) = self.node_dense(other_dense) else {
-                break;
-            };
             let next = next.load(Ordering::Acquire);
             let edge_layer = layer(edge_layer.load(Ordering::Acquire));
-            if !node.current()
-                || !other.current()
-                || !active.load(Ordering::Acquire)
-                || stamp_cell.load(Ordering::Acquire) != stamp
+            // Every field above was written before the slot's stamp could change on recycle, so
+            // an unchanged stamp proves the owner and link belong to this list position.
+            if stamp_cell.load(Ordering::Acquire) != stamp || owner != node.dense() {
+                match cursor.restart(Self::adjacency_head(heads, node)) {
+                    Some(head) => {
+                        token = head;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if !node.current() {
+                break;
+            }
+            // A relationship being deleted keeps its link until the slot is recycled, so the walk
+            // continues past it instead of dropping every older, untouched relationship.
+            if was_active
+                && cursor.should_emit(stamp)
+                && let Some(other) = self.node_dense(other_dense)
+                && other.current()
+                && active.load(Ordering::Acquire)
+                && stamp_cell.load(Ordering::Acquire) == stamp
+                && !visit(other, dense, stamp, active, stamp_cell, edge_layer)
             {
                 break;
             }
-            if !visit(other, dense, stamp, active, stamp_cell, edge_layer) {
-                break;
-            }
-            previous_stamp = stamp;
+            cursor.advance(stamp);
             token = next;
         }
+    }
+
+    fn adjacency_head(heads: &AtomicColumn<AtomicU64>, node: NodeView<'_>) -> u64 {
+        heads
+            .get(node.dense as usize)
+            .map_or(NO_EDGE, |head| head.load(Ordering::Acquire))
     }
 
     fn walk_adjacency<'a>(
@@ -2503,7 +2724,6 @@ impl GraphStore {
         if !mask.contains_layer(node.layer()) || limit == 0 {
             return;
         }
-        let id = node.id();
         let heads = if outgoing {
             &self.0.outgoing
         } else {
@@ -2514,49 +2734,69 @@ impl GraphStore {
         } else {
             &self.0.next_in
         };
-        let mut token = heads
-            .get(node.dense as usize)
-            .map_or(NO_EDGE, |head| head.load(Ordering::Acquire));
+        let owners = if outgoing {
+            &self.0.edge_sources
+        } else {
+            &self.0.edge_targets
+        };
+        let mut token = Self::adjacency_head(heads, node);
         let mut visited = 0;
-        let mut previous_stamp = u64::MAX;
+        let mut cursor = AdjacencyCursor::new();
         while token != NO_EDGE && node.current() {
             let Ok(dense) = u32::try_from(token) else {
                 break;
             };
-            let Some(edge) = self.edge_dense(dense) else {
+            let (Some(stamp_cell), Some(link)) = (
+                self.0.edge_stamps.get(dense as usize),
+                links.get(dense as usize),
+            ) else {
                 break;
             };
-            if edge.stamp >= previous_stamp
-                || (if outgoing {
-                    edge.source()
-                } else {
-                    edge.target()
-                }) != id
-            {
-                break;
-            }
-            let next = links
-                .get(edge.dense as usize)
-                .map_or(NO_EDGE, |link| link.load(Ordering::Acquire));
-            if !edge.current() {
-                break;
-            }
-            let other_id = if outgoing {
-                edge.target()
-            } else {
-                edge.source()
-            };
-            let other_dense = if outgoing {
-                load(&self.0.edge_targets, edge.dense)
-            } else {
-                load(&self.0.edge_sources, edge.dense)
-            } as u32;
-            if let Some(other) = self.node_dense(other_dense) {
-                // Recycled edge/endpoint slots must still match the identities captured above.
-                if !edge.current() || other.id() != other_id {
-                    break;
+            let stamp = stamp_cell.load(Ordering::Acquire);
+            if !cursor.descends_to(stamp) {
+                // The slot was recycled into a newer relationship after we read its link.
+                match cursor.restart(Self::adjacency_head(heads, node)) {
+                    Some(head) => {
+                        token = head;
+                        continue;
+                    }
+                    None => break,
                 }
-                if mask.contains_layer(edge.layer())
+            }
+            let owner = load(owners, dense);
+            let next = link.load(Ordering::Acquire);
+            // `None` while the relationship is being deleted or an endpoint is gone.
+            let edge = self.edge_dense(dense);
+            // Recycling publishes its new stamp before rewriting owner and link, so an unchanged
+            // stamp proves both still describe this list position.
+            if stamp_cell.load(Ordering::Acquire) != stamp || owner != u64::from(node.dense()) {
+                match cursor.restart(Self::adjacency_head(heads, node)) {
+                    Some(head) => {
+                        token = head;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            // A relationship being deleted keeps its link until the slot is recycled, so the walk
+            // continues past it instead of dropping every older, untouched relationship.
+            if let Some(edge) = edge.filter(|edge| edge.stamp == stamp)
+                && cursor.should_emit(stamp)
+            {
+                let other_id = if outgoing {
+                    edge.target()
+                } else {
+                    edge.source()
+                };
+                let other_dense = if outgoing {
+                    load(&self.0.edge_targets, edge.dense)
+                } else {
+                    load(&self.0.edge_sources, edge.dense)
+                } as u32;
+                if let Some(other) = self.node_dense(other_dense)
+                    && edge.current()
+                    && other.id() == other_id
+                    && mask.contains_layer(edge.layer())
                     && mask.contains_layer(other.layer())
                     && kind.is_none_or(|kind| kind == edge.relationship_type())
                 {
@@ -2567,7 +2807,7 @@ impl GraphStore {
                     }
                 }
             }
-            previous_stamp = edge.stamp;
+            cursor.advance(stamp);
             token = next;
         }
     }
@@ -2751,7 +2991,7 @@ impl GraphStore {
             &self.0.edge_revisions,
         ]
         .into_iter()
-        .map(Segments::allocated_bytes)
+        .map(AtomicColumn::allocated_bytes)
         .sum::<usize>()
             + self.0.node_stamps.allocated_bytes()
             + self.0.node_writers.allocated_bytes()
@@ -3067,7 +3307,7 @@ impl<'de> Visitor<'de> for RowsSeed<'_> {
 }
 
 struct AtomicColumnSeed<'a> {
-    column: &'a Segments<AtomicU64>,
+    column: &'a AtomicColumn<AtomicU64>,
     layers: bool,
 }
 impl<'de> DeserializeSeed<'de> for AtomicColumnSeed<'_> {
@@ -3180,6 +3420,7 @@ impl GraphStore {
                 self.0.node_counts.adjust(layer, None, true);
                 for label in self.labels(row as u32).iter() {
                     self.0.node_counts.adjust(layer, Some(label.0), true);
+                    self.0.label_rows.insert(label.0, row as u32);
                 }
             } else {
                 self.0.node_properties.clear(row as u32);
@@ -3725,6 +3966,166 @@ mod tests {
         assert_eq!(graph.clone().reserve_edge_id(1)?, EdgeId(20_001));
         assert!(graph.reserve_node_id(u64::MAX).is_err());
         assert!(graph.reserve_edge_id(u64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sparse_property_allocates_only_the_runs_it_touches() -> Result<()> {
+        let graph = GraphStore::default();
+        let rare = graph.catalog().intern_property("rare")?;
+        let nodes = 65_536_u64;
+        for id in 1..=nodes {
+            // One node in a hundred carries the property, interleaved with the rest.
+            let properties = if id % 100 == 0 {
+                vec![(rare, ScalarValue::Integer(id as i64))]
+            } else {
+                Vec::new()
+            };
+            graph.insert_node(NodeInput {
+                id: NodeId(id),
+                layer: Layer::Observed,
+                revision: 1,
+                labels: Vec::new(),
+                properties,
+            })?;
+        }
+        let column = graph
+            .0
+            .node_properties
+            .column(rare, false)
+            .ok_or_else(|| missing("column"))?;
+        let cells = column.cells.allocated_bytes();
+        let values = nodes / 100;
+        // At most one 16-cell run per value, plus each page's run table and the directory.
+        let pages = nodes as usize / SEGMENT;
+        let bound = values as usize * size_of::<SubPage<PropertyCell>>()
+            + pages * size_of::<CellPage<PropertyCell>>()
+            + 3 * SEGMENT * size_of::<OnceLock<Directory<CellPage<PropertyCell>>>>()
+            + size_of::<Segments<PropertyCell>>();
+        assert!(cells <= bound, "{cells} bytes for {values} values");
+        assert!(
+            cells < pages * SEGMENT * size_of::<OnceLock<PropertyCell>>(),
+            "a sparse column must cost less than full pages"
+        );
+        for id in (100..=nodes).step_by(100) {
+            assert_eq!(
+                graph.node(NodeId(id)).and_then(|node| node.property(rare)),
+                Some(ScalarValue::Integer(id as i64))
+            );
+        }
+        assert_eq!(
+            graph.node(NodeId(101)).and_then(|node| node.property(rare)),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_node_columns_cost_their_value_width_per_node() -> Result<()> {
+        let graph = GraphStore::default();
+        let nodes = 65_536_u64;
+        for id in 1..=nodes {
+            graph.insert_node(NodeInput {
+                id: NodeId(id),
+                layer: Layer::Observed,
+                revision: 1,
+                labels: Vec::new(),
+                properties: Vec::new(),
+            })?;
+        }
+        let atomic = graph.0.node_ids.allocated_bytes()
+            + graph.0.node_layers.allocated_bytes()
+            + graph.0.node_revisions.allocated_bytes()
+            + graph.0.node_stamps.allocated_bytes()
+            + graph.0.outgoing.allocated_bytes()
+            + graph.0.incoming.allocated_bytes()
+            + graph.0.node_active.allocated_bytes()
+            + graph.0.node_free.links.allocated_bytes();
+        // Seven 8-byte columns, one 1-byte flag and one 4-byte link per node, plus at most three
+        // directory levels per column.
+        let payload = nodes as usize * (7 * 8 + 1 + 4);
+        let directories = 8 * 3 * SEGMENT * size_of::<OnceLock<Directory<[AtomicU64; SEGMENT]>>>();
+        assert!(
+            atomic <= payload + directories + 8 * size_of::<AtomicColumn<AtomicU64>>(),
+            "{atomic} bytes for {nodes} nodes"
+        );
+        assert_eq!(graph.node_count(), nodes as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn label_scans_match_a_full_filtered_scan_through_churn() -> Result<()> {
+        let graph = GraphStore::default();
+        let labels = (0..4)
+            .map(|index| graph.catalog().intern_label(&format!("L{index}")))
+            .collect::<Result<Vec<_>>>()?;
+        let mut state = 0x853c_49e6_748f_ea9b_u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut live = Vec::<u64>::new();
+        let mut next_id = 1_u64;
+        for revision in 1..4_000_u64 {
+            match next(10) {
+                0..=4 => {
+                    let mut chosen = labels
+                        .iter()
+                        .copied()
+                        .filter(|_| next(2) == 0)
+                        .collect::<Vec<_>>();
+                    chosen.sort_unstable();
+                    graph.insert_node(NodeInput {
+                        id: NodeId(next_id),
+                        layer: if next(5) == 0 {
+                            Layer::Knowledge
+                        } else {
+                            Layer::Observed
+                        },
+                        revision,
+                        labels: chosen,
+                        properties: Vec::new(),
+                    })?;
+                    live.push(next_id);
+                    next_id += 1;
+                }
+                5..=6 if !live.is_empty() => {
+                    let id = live.swap_remove(next(live.len() as u64) as usize);
+                    graph.delete_node(NodeId(id), true, revision)?;
+                }
+                7..=8 if !live.is_empty() => {
+                    let id = live[next(live.len() as u64) as usize];
+                    let label = labels[next(labels.len() as u64) as usize];
+                    if next(2) == 0 {
+                        graph.add_node_labels(NodeId(id), vec![label], revision)?;
+                    } else {
+                        graph.remove_node_labels(NodeId(id), vec![label], revision)?;
+                    }
+                }
+                _ => {}
+            }
+            if revision % 250 == 0 {
+                for mask in [LayerMask::OBSERVED, LayerMask::AUTHORITY] {
+                    for label in labels.iter().copied().map(Some).chain([None]) {
+                        let indexed = graph
+                            .scan_nodes(label, mask)
+                            .map(|node| node.dense())
+                            .collect::<Vec<_>>();
+                        let full = graph
+                            .nodes()
+                            .filter(|node| {
+                                mask.contains_layer(node.layer())
+                                    && label.is_none_or(|label| node.labels().contains(&label))
+                            })
+                            .map(|node| node.dense())
+                            .collect::<Vec<_>>();
+                        assert_eq!(indexed, full, "revision {revision} label {label:?}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

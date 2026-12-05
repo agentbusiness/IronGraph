@@ -21,6 +21,10 @@ struct Parser<'source> {
     pattern_predicates_allowed: bool,
     existential_subquery_depth: usize,
     expression_depth: usize,
+    /// Longest operator chain (left spine plus nested operands) among the expressions built since
+    /// the enclosing `nested_expression` started. It carries a sub-expression's depth into the
+    /// chain that wraps it, so the chain bound limits the whole tree rather than each level.
+    returned_spine: usize,
 }
 
 const I64_MIN_MAGNITUDE: u64 = 1_u64 << (i64::BITS - 1);
@@ -71,6 +75,7 @@ impl<'source> Parser<'source> {
             pattern_predicates_allowed: false,
             existential_subquery_depth: 0,
             expression_depth: 0,
+            returned_spine: 0,
         }
     }
 
@@ -1437,6 +1442,7 @@ impl<'source> Parser<'source> {
     }
 
     fn nested_expression(&mut self, minimum_binding: u8) -> Result<Expression> {
+        let enclosing_spine = std::mem::take(&mut self.returned_spine);
         let mut left = if self.eat_word("NOT") {
             Expression::Unary {
                 operation: UnaryOperator::Not,
@@ -1463,7 +1469,10 @@ impl<'source> Parser<'source> {
             // the depth guard above never sees them. They still build a left-nested tree, and
             // dropping or walking that tree does recurse: an unbounded chain aborts the process
             // when the AST is released, long after parsing appeared to succeed. Bound the spine.
-            chained = chained.saturating_add(1);
+            // A parenthesized or nested operand already carries its own chain, so the bound
+            // counts from the deepest operand built so far; otherwise nesting chains inside
+            // parentheses would multiply the depth past the limit.
+            chained = chained.max(self.returned_spine).saturating_add(1);
             if chained > MAXIMUM_EXPRESSION_CHAIN {
                 return Err(Error::new(
                     ErrorCode::QuerySyntax,
@@ -1570,6 +1579,8 @@ impl<'source> Parser<'source> {
                 };
             }
         }
+        // Report this expression's spine to the chain that wraps it.
+        self.returned_spine = enclosing_spine.max(chained.max(self.returned_spine));
         Ok(left)
     }
 
@@ -1694,6 +1705,7 @@ impl<'source> Parser<'source> {
             return Ok(Expression::pattern_predicate(pattern));
         }
         let token = self.peek().clone();
+        let keyword = !self.token_is_quoted_at(0);
         match token.kind {
             TokenKind::Integer(value) => {
                 let Ok(value) = i64::try_from(value) else {
@@ -1715,38 +1727,42 @@ impl<'source> Parser<'source> {
                 self.advance();
                 Ok(Expression::Parameter(value))
             }
-            TokenKind::Identifier(ref value) if value.eq_ignore_ascii_case("NULL") => {
+            TokenKind::Identifier(ref value) if keyword && value.eq_ignore_ascii_case("NULL") => {
                 self.advance();
                 Ok(Expression::Literal(ScalarValue::Null))
             }
-            TokenKind::Identifier(ref value) if value.eq_ignore_ascii_case("TRUE") => {
+            TokenKind::Identifier(ref value) if keyword && value.eq_ignore_ascii_case("TRUE") => {
                 self.advance();
                 Ok(Expression::Literal(ScalarValue::Boolean(true)))
             }
-            TokenKind::Identifier(ref value) if value.eq_ignore_ascii_case("FALSE") => {
+            TokenKind::Identifier(ref value) if keyword && value.eq_ignore_ascii_case("FALSE") => {
                 self.advance();
                 Ok(Expression::Literal(ScalarValue::Boolean(false)))
             }
-            TokenKind::Identifier(ref value) if value.eq_ignore_ascii_case("CASE") => {
+            TokenKind::Identifier(ref value) if keyword && value.eq_ignore_ascii_case("CASE") => {
                 self.case_expression()
             }
             TokenKind::Identifier(ref value)
-                if value.eq_ignore_ascii_case("EXISTS")
+                if keyword
+                    && value.eq_ignore_ascii_case("EXISTS")
                     && self.peek_symbol_at(1, Symbol::LeftBrace) =>
             {
                 self.existential_subquery_expression()
             }
             TokenKind::Identifier(ref value)
-                if value.eq_ignore_ascii_case("REDUCE")
+                if keyword
+                    && value.eq_ignore_ascii_case("REDUCE")
                     && self.peek_symbol_at(1, Symbol::LeftParen) =>
             {
                 self.reduce_expression()
             }
             TokenKind::Identifier(ref value)
-                if matches!(
-                    value.to_ascii_uppercase().as_str(),
-                    "ALL" | "ANY" | "NONE" | "SINGLE"
-                ) && self.peek_symbol_at(1, Symbol::LeftParen) =>
+                if keyword
+                    && matches!(
+                        value.to_ascii_uppercase().as_str(),
+                        "ALL" | "ANY" | "NONE" | "SINGLE"
+                    )
+                    && self.peek_symbol_at(1, Symbol::LeftParen) =>
             {
                 self.list_predicate_expression()
             }
@@ -2233,7 +2249,16 @@ impl<'source> Parser<'source> {
     }
 
     fn peek_word_at(&self, offset: usize, expected: &str) -> bool {
-        matches!(self.tokens.get(self.cursor + offset).map(|token| &token.kind), Some(TokenKind::Identifier(value)) if value.eq_ignore_ascii_case(expected))
+        !self.token_is_quoted_at(offset)
+            && matches!(self.tokens.get(self.cursor + offset).map(|token| &token.kind), Some(TokenKind::Identifier(value)) if value.eq_ignore_ascii_case(expected))
+    }
+
+    /// True when the identifier token at `offset` was written in backticks. A quoted name is
+    /// always a symbolic name, never a keyword or literal: `` `true` `` names a variable.
+    fn token_is_quoted_at(&self, offset: usize) -> bool {
+        self.tokens
+            .get(self.cursor + offset)
+            .is_some_and(|token| self.source.as_bytes().get(token.span.start) == Some(&b'`'))
     }
 
     fn expect_symbol(&mut self, expected: Symbol) -> Result<()> {
@@ -2425,6 +2450,26 @@ mod tests {
             let error = parse(&source).expect_err("long operator chains must be refused");
             assert_eq!(error.code, ErrorCode::QuerySyntax);
         }
+    }
+
+    #[test]
+    fn chains_nested_in_parentheses_share_one_spine_bound() {
+        // Each level stays far below the per-chain limit, but nesting multiplies the tree depth.
+        // Before the spine was carried across levels, this built a tree tens of thousands of
+        // links deep that only failed later, when dropping or walking it overflowed the stack.
+        let nested = |levels: usize, links: usize| {
+            let mut expression = "1".to_owned();
+            for _ in 0..levels {
+                expression = format!("({expression}{})", " + 1".repeat(links));
+            }
+            format!("RETURN {expression}")
+        };
+        let error = parse(&nested(100, 100)).expect_err("nested chains must share the bound");
+        assert_eq!(error.code, ErrorCode::QuerySyntax);
+        parse(&nested(30, 100)).expect("nested chains within the bound still parse");
+        // Sibling expressions do not add to each other's spine.
+        let wide = format!("RETURN [{}]", vec!["1 + 1 + 1"; 5_000].join(", "));
+        parse(&wide).expect("many short sibling expressions parse");
     }
 
     #[test]

@@ -272,15 +272,150 @@ fn dense_adjacency_paused_captured_head_reuse_rejects_other_owner() -> Result<()
                 assert!(current.iter().any(|(edge, _)| *edge == 999));
                 assert!(current.iter().all(|(edge, _)| *edge != 107));
             } else {
-                assert!(
-                    pairs.is_empty(),
-                    "old head traversed another owner's recycled row"
-                );
+                // The captured head now belongs to another owner. The walk must not emit that
+                // row, and it restarts from the live head so the owner's remaining relationships
+                // are still returned in full.
+                let current = current_pairs(&graph, NodeId(10), true, &pairs)?;
+                let mut expected = graph
+                    .expand_out(NodeId(10), None, LayerMask::ALL)?
+                    .into_iter()
+                    .map(|(edge, other)| (edge.id().0, other.id().0))
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                assert_eq!(current, expected, "old head traversed another owner's row");
+                assert!(current.iter().all(|(edge, _)| *edge != 107 && *edge != 999));
             }
             Ok(())
         })?;
     }
     println!("CANONICAL_DENSE_ADJACENCY_PASS");
+    Ok(())
+}
+
+#[test]
+fn dense_adjacency_walk_continues_past_a_relationship_deleted_under_it() -> Result<()> {
+    let Fixture { graph, .. } = fixture()?;
+    let owner = graph.node(NodeId(10)).ok_or_else(|| missing("owner"))?;
+    // The reader is positioned on the head relationship when that relationship is deleted and
+    // its slot is not yet recycled.
+    let head = load(&graph.0.outgoing, owner.dense());
+    let head_edge = graph.edge_dense(u32::try_from(head).map_err(|_| missing("head"))?);
+    assert_eq!(head_edge.map(|edge| edge.id()), Some(EdgeId(107)));
+    graph.delete_edge(EdgeId(107), 2)?;
+    let mut pairs = Vec::new();
+    graph.walk_neighbor_denses_from(owner, true, LayerMask::ALL, head, |neighbor, edge| {
+        pairs.push((neighbor, edge));
+    });
+    let current = current_pairs(&graph, NodeId(10), true, &pairs)?;
+    assert_eq!(
+        current,
+        vec![
+            (100, 20),
+            (101, 20),
+            (103, 10),
+            (104, 30),
+            (105, 50),
+            (106, 60)
+        ],
+        "older relationships below a deleted one must still be visited"
+    );
+    Ok(())
+}
+
+#[test]
+fn dense_adjacency_concurrent_churn_never_hides_untouched_relationships() -> Result<()> {
+    let graph = GraphStore::default();
+    let kind = graph.catalog().intern_relationship_type("LINK")?;
+    for id in 1..=3 {
+        graph.insert_node(NodeInput {
+            id: NodeId(id),
+            layer: Layer::Observed,
+            revision: 1,
+            labels: Vec::new(),
+            properties: Vec::new(),
+        })?;
+    }
+    let edge = |id: u64, target: u64, revision: u64| EdgeInput {
+        id: EdgeId(id),
+        source: NodeId(1),
+        target: NodeId(target),
+        relationship_type: kind,
+        layer: Layer::Observed,
+        revision,
+        properties: Vec::new(),
+    };
+    // Stable relationships are inserted first and never touched again.
+    let stable: BTreeSet<u64> = (1..=64).collect();
+    for &id in &stable {
+        graph.insert_edge(edge(id, 2, 1))?;
+    }
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| -> Result<()> {
+        let readers = (0..4)
+            .map(|reader| {
+                let graph = &graph;
+                let stable = &stable;
+                let done = &done;
+                scope.spawn(move || -> Result<usize> {
+                    let mut reads = 0_usize;
+                    while !done.load(Ordering::Acquire) || reads < 8 {
+                        let seen: BTreeSet<u64> = if reader % 2 == 0 {
+                            graph
+                                .expand_out(NodeId(1), None, LayerMask::ALL)?
+                                .into_iter()
+                                .map(|(edge, _)| edge.id().0)
+                                .collect()
+                        } else {
+                            let node = graph.node(NodeId(1)).ok_or_else(|| missing("owner"))?;
+                            let mut seen = BTreeSet::new();
+                            graph.try_visit_neighbors(
+                                node,
+                                true,
+                                LayerMask::ALL,
+                                || Ok(()),
+                                |edge, _| {
+                                    seen.insert(edge.id().0);
+                                    Ok(())
+                                },
+                            )?;
+                            seen
+                        };
+                        if let Some(missing) = stable.difference(&seen).next() {
+                            return Err(Error::internal(format!(
+                                "reader {reader} lost untouched relationship {missing}"
+                            )));
+                        }
+                        reads += 1;
+                    }
+                    Ok(reads)
+                })
+            })
+            .collect::<Vec<_>>();
+        // Newer relationships are repeatedly inserted at the head and deleted, recycling slots.
+        let mut next_id = 1_000;
+        let mut revision = 2;
+        for _ in 0..4_000 {
+            let mut churn = Vec::new();
+            for _ in 0..4 {
+                graph.insert_edge(edge(next_id, 3, revision))?;
+                churn.push(next_id);
+                next_id += 1;
+                revision += 1;
+            }
+            for id in churn {
+                graph.delete_edge(EdgeId(id), revision)?;
+                revision += 1;
+            }
+        }
+        done.store(true, Ordering::Release);
+        for reader in readers {
+            let reads = reader
+                .join()
+                .map_err(|_| Error::internal("reader panicked"))??;
+            assert!(reads >= 8);
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 

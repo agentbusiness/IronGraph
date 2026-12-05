@@ -1162,6 +1162,88 @@ async fn durable_pending_owner_commit_wakes_idle_embedding_worker() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_owner_whose_revision_moved_without_new_work_is_still_embedded() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let encoder = Arc::new(ContentEncoder::new()?);
+    let boot = open(directory.path(), encoder.clone()).await?;
+    let database = boot.backend();
+    wait_embedding_idle(database).await?;
+    query_async(database, "CREATE PROJECT moved_revision").await?;
+    // Hold the worker inside inference on one owner.
+    encoder.entered.store(false, Ordering::Release);
+    encoder.paused.store(true, Ordering::Release);
+    query_async(
+        database,
+        "USE moved_revision CREATE (:Document {body:'guitar blocker'})",
+    )
+    .await?;
+    wait_until(|| Ok(encoder.entered.load(Ordering::Acquire)))
+        .await
+        .map_err(|e| Error::internal(format!("blocking owner never reached inference: {e}")))?;
+    // While it waits, another owner is created (pending at its first revision), then only an
+    // operational field changes: the revision advances, but no new semantic work is recorded.
+    query_async(
+        database,
+        "USE moved_revision CREATE (:Document {body:'table target'})",
+    )
+    .await?;
+    query_async(
+        database,
+        "USE moved_revision MATCH (n:Document {body:'table target'}) SET n.updated_at = 1",
+    )
+    .await?;
+    encoder.paused.store(false, Ordering::Release);
+    wait_embeddings(database, "moved_revision", &encoder)
+        .await
+        .map_err(|e| Error::internal(format!("owner with a moved revision was dropped: {e}")))?;
+    database.shutdown_embedding_jobs().await?;
+    boot.runtime().shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_dataset_import_leaves_no_partial_project() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let encoder = Arc::new(ContentEncoder::new()?);
+    encoder.paused.store(true, Ordering::Release);
+    let boot = open(directory.path(), encoder.clone()).await?;
+    let database = boot.backend().clone();
+    let request: QueryRequest = serde_json::from_value(serde_json::json!({
+        "request_id": Uuid::new_v4(),
+        "query": "IMPORT DATASET dblp",
+    }))
+    .map_err(|error| Error::internal(error.to_string()))?;
+    let cancellation = request.cancellation.clone();
+    let importer = {
+        let database = database.clone();
+        std::thread::spawn(move || {
+            database.import_example_dataset(&request, "dblp", &mut |_| Ok(()))
+        })
+    };
+    // Cancel only after the project exists, so cleanup is what removes it.
+    wait_until(|| Ok(database.resolve_project_name("dblp").is_ok()))
+        .await
+        .map_err(|e| Error::internal(format!("import never created its project: {e}")))?;
+    cancellation.cancel();
+    let result = tokio::task::spawn_blocking(move || importer.join())
+        .await
+        .map_err(|error| Error::internal(error.to_string()))?
+        .map_err(|_| Error::internal("importer panicked"))?;
+    assert!(
+        result.is_err(),
+        "a cancelled import must not report success"
+    );
+    assert!(
+        database.resolve_project_name("dblp").is_err(),
+        "a cancelled import must remove its partial project"
+    );
+    encoder.paused.store(false, Ordering::Release);
+    database.shutdown_embedding_jobs().await?;
+    boot.runtime().shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retrieval_span_record_recovery_and_query_methods() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let encoder = Arc::new(ContentEncoder::new()?);
@@ -1473,6 +1555,145 @@ async fn paused_embedding_keeps_graph_queries_responsive_and_fences_endpoint_cha
             .any(|text| text.contains(&complete_body)),
         "encoder receives complete owner text including its trailing content"
     );
+    boot.runtime().shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_skips_exactly_the_owners_whose_vectors_are_current() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let encoder = Arc::new(ContentEncoder::new()?);
+    let boot = open(directory.path(), encoder.clone()).await?;
+    let database = boot.backend().as_ref().clone();
+    query_async(&database, "CREATE PROJECT skip").await?;
+    query_async(
+        &database,
+        "USE skip CREATE (a:Document {body:'contract original'}), (b:Person {name:'Ada'}), (a)-[:ABOUT {description:'original relationship'}]->(b)",
+    )
+    .await?;
+    wait_embeddings(&database, "skip", &encoder).await?;
+    wait_embedding_idle(&database).await?;
+    let project = database.resolve_project_name("skip")?;
+    let owners = |live: &ProjectState| {
+        let mut owners = live
+            .graph
+            .nodes()
+            .map(|node| (crate::types::EntityKind::Node, node.id().0))
+            .collect::<Vec<_>>();
+        owners.extend(
+            live.graph
+                .edges()
+                .map(|edge| (crate::types::EntityKind::Relationship, edge.id().0)),
+        );
+        owners
+            .into_iter()
+            .map(
+                |(kind, entity_id)| super::super::embedding_jobs::EmbeddingOwner {
+                    project,
+                    kind,
+                    entity_id,
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+    let (live, _) = database.capture_canonical_project(project)?;
+    for owner in owners(&live) {
+        let revision = embedding_owner_dependencies(&live, owner)
+            .0
+            .unwrap_or(1)
+            .max(1);
+        assert!(
+            embedding_owner_is_current(&live, owner, revision),
+            "{owner:?} has a current vector and must be skipped"
+        );
+    }
+    encoder.paused.store(true, Ordering::Release);
+    query_async(
+        &database,
+        "USE skip MATCH (n:Document) SET n.body = 'guitar replacement'",
+    )
+    .await?;
+    let (live, _) = database.capture_canonical_project(project)?;
+    let stale = owners(&live)
+        .into_iter()
+        .filter(|owner| {
+            let revision = embedding_owner_dependencies(&live, *owner)
+                .0
+                .unwrap_or(1)
+                .max(1);
+            !embedding_owner_is_current(&live, *owner, revision)
+        })
+        .count();
+    assert!(stale >= 1, "a changed owner must not be skipped");
+    encoder.paused.store(false, Ordering::Release);
+    wait_embeddings(&database, "skip", &encoder).await?;
+    database.shutdown_embedding_jobs().await?;
+    boot.runtime().shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_explicit_transaction_sees_every_prior_statement_and_commits_them_all() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let encoder = Arc::new(ContentEncoder::new()?);
+    let boot = open(directory.path(), encoder.clone()).await?;
+    let database = boot.backend().as_ref().clone();
+    query_async(&database, "CREATE PROJECT long_transaction").await?;
+    let project = database.resolve_project_name("long_transaction")?;
+    let worker = database.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut transaction =
+            worker.begin(Some(project), None, CommitAcknowledgement::Published)?;
+        let mut run = |statement: String| -> Result<serde_json::Value> {
+            let request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::new_v4(),
+                "project_id": project,
+                "query": statement,
+            }))
+            .map_err(|error| Error::internal(error.to_string()))?;
+            let mut values = Vec::new();
+            transaction.run(request, &mut |event| {
+                match event {
+                    QueryStreamEvent::Batch { columns, .. } => {
+                        for column in columns {
+                            values.extend(column.values);
+                        }
+                    }
+                    QueryStreamEvent::Error { code, message, .. } => {
+                        return Err(Error::new(code, message));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            serde_json::to_value(values).map_err(|error| Error::internal(error.to_string()))
+        };
+        for index in 0..300 {
+            run(format!("CREATE (:Step {{index: {index}}})"))?;
+            if index % 50 == 49 {
+                let seen = run("MATCH (s:Step) RETURN count(s)".to_owned())?;
+                assert_eq!(
+                    seen[0]["value"],
+                    (index + 1).to_string(),
+                    "statement {index} must see every earlier statement's writes: {seen}"
+                );
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| Error::internal(error.to_string()))??;
+    let rows = query_async(
+        &database,
+        "USE long_transaction MATCH (s:Step) RETURN count(s), min(s.index), max(s.index)",
+    )
+    .await?;
+    assert_eq!(rows[0][0]["value"], "300");
+    assert_eq!(rows[0][1]["value"], "0");
+    assert_eq!(rows[0][2]["value"], "299");
+    database.shutdown_embedding_jobs().await?;
     boot.runtime().shutdown().await?;
     Ok(())
 }

@@ -2649,7 +2649,7 @@ mod tests {
     #[test]
     #[ignore = "requires an available physical Metal device"]
     fn metal_builds_flat_ivf_pq_pages_with_bounded_device_assignment() -> Result<()> {
-        let mut vectors = VectorIndex::new(4, Similarity::Euclidean)?;
+        let vectors = VectorIndex::new(4, Similarity::Euclidean)?;
         for row in 0..64_u64 {
             let value = row as f32 / 64.0;
             vectors.upsert(row + 1, &[value, 1.0 - value, value * value, 0.5], row + 1)?;

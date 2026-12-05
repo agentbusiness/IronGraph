@@ -123,7 +123,20 @@ impl StreamServer {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(error) => {
+                            crate::protocol::pause_after_accept_error("kafka", &error).await;
+                            continue;
+                        }
+                    };
+                    // Kafka requests and responses are small frames; Nagle would hold each
+                    // response behind the previous one's acknowledgement. A socket the peer
+                    // already reset cannot take options; drop only that connection.
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::debug!(%error, "dropping Kafka connection that rejected TCP_NODELAY");
+                        continue;
+                    }
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                         drop(stream);
                         continue;
@@ -212,18 +225,15 @@ where
             Error::internal("Kafka fixed request header length changed unexpectedly")
         })?);
         let body_length = length as usize - prefix.len();
-        let fixed_workspace = match api_key {
-            // Produce and Fetch are sized from their bounded request bodies after those bytes are
-            // available. Until then, only the request allocation itself is admitted.
-            0 | 1 => 0,
-            _ => MAX_RESPONSE_BODY,
-        };
-        let initial_bytes = body_length
-            .checked_add(fixed_workspace)
-            .and_then(|bytes| bytes.checked_add(REQUEST_WORKSPACE_OVERHEAD))
+        // Every request first admits its own body plus a small fixed workspace. Produce and Fetch
+        // are sized from their bounded request bodies once those bytes are available; every other
+        // API (Metadata, Heartbeat, offset and group coordination) answers with a small response
+        // that is accounted at its actual size after it is built.
+        let mut request_bytes = body_length
+            .checked_add(REQUEST_WORKSPACE_OVERHEAD)
             .ok_or_else(|| Error::internal("Kafka request workspace overflow"))?;
         let governor = process_broker_memory();
-        let mut memory = governor.reserve(initial_bytes).await?;
+        let mut memory = governor.reserve(request_bytes).await?;
         let mut body = memory
             .spawn_blocking(move || vec![0u8; body_length])
             .await
@@ -246,9 +256,12 @@ where
                 .map_err(|error| {
                     Error::internal(format!("Kafka workspace worker failed: {error}"))
                 })??;
-            memory.try_grow_to(body_length.checked_add(request_workspace).ok_or_else(|| {
-                Error::internal("Kafka request workspace reservation overflow")
-            })?)?;
+            request_bytes = body_length
+                .checked_add(request_workspace)
+                .ok_or_else(|| Error::internal("Kafka request workspace reservation overflow"))?;
+            // Under pressure the request waits for capacity; it is never answered by closing
+            // the connection.
+            memory.grow_to(request_bytes).await?;
         }
         // `Bytes::from(Vec)` transfers the request allocation without copying its full contents.
         // Clones handed to blocking request execution then increment only the shared owner.
@@ -292,6 +305,10 @@ where
                 break handled;
             };
             let response = handled.response;
+            // A long-polling consumer keeps only its request and the small not-yet-satisfying
+            // response while it waits; the fetch workspace is returned to the process budget and
+            // re-admitted before the next attempt.
+            memory.shrink_to(body_length.saturating_add(response.len()))?;
             if wakeups >= MAX_FETCH_WAKEUPS {
                 // A hot partition must not force unbounded re-encoding, but the defensive wakeup
                 // cap must not turn max_wait/min_bytes into an arbitrary early response either.
@@ -300,12 +317,14 @@ where
                 drop(response);
                 tokio::time::sleep_until(wait_deadline).await;
                 final_fetch_after_deadline = true;
+                memory.grow_to(request_bytes).await?;
                 continue;
             }
             match tokio::time::timeout_at(wait_deadline, change_receiver.changed()).await {
                 Ok(Ok(())) => {
                     drop(response);
                     wakeups += 1;
+                    memory.grow_to(request_bytes).await?;
                 }
                 Ok(Err(_)) | Err(_) => {
                     break HandledRequest {
@@ -317,6 +336,15 @@ where
             }
         };
         if handled.should_respond {
+            // Account the built response at its actual size while it is written. Most responses
+            // already fit the admitted workspace; Metadata, coordination replies, and a fetch
+            // that returned an oversized first record grow it here.
+            let response_bytes = body_length
+                .saturating_add(handled.response.len())
+                .saturating_add(REQUEST_WORKSPACE_OVERHEAD);
+            if response_bytes > request_bytes {
+                memory.grow_to(response_bytes).await?;
+            }
             let framed_length = handled
                 .response
                 .len()
@@ -328,18 +356,60 @@ where
                     "Kafka response exceeds the process frame bound",
                 ));
             }
-            stream
-                .write_i32(
-                    i32::try_from(framed_length)
-                        .map_err(|_| Error::internal("Kafka response exceeds i32"))?,
-                )
-                .await?;
-            stream.write_i32(correlation).await?;
-            stream.write_all(&handled.response).await?;
-            stream.flush().await?;
+            write_response(
+                &mut stream,
+                i32::try_from(framed_length)
+                    .map_err(|_| Error::internal("Kafka response exceeds i32"))?,
+                correlation,
+                &handled.response,
+            )
+            .await?;
         }
         drop(memory);
     }
+}
+
+/// A response body up to this size is copied behind its 8-byte header and sent in one write,
+/// so the common small replies (Metadata, Heartbeat, offset and group coordination, small
+/// fetches) leave as one segment on every transport. A larger body is not copied: the header
+/// and body go out as one vectored write where the transport supports it.
+const SINGLE_WRITE_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Writes one framed response: length, correlation id, body, then a single flush. The bytes
+/// are exactly the length and correlation id as big-endian `i32` followed by the body.
+async fn write_response<T>(
+    stream: &mut T,
+    framed_length: i32,
+    correlation: i32,
+    response: &[u8],
+) -> Result<()>
+where
+    T: AsyncWrite + Unpin,
+{
+    let mut header = [0_u8; 8];
+    header[..4].copy_from_slice(&framed_length.to_be_bytes());
+    header[4..].copy_from_slice(&correlation.to_be_bytes());
+    if response.len() <= SINGLE_WRITE_RESPONSE_BYTES {
+        let mut frame = Vec::with_capacity(header.len() + response.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(response);
+        stream.write_all(&frame).await?;
+    } else {
+        let mut slices = [
+            std::io::IoSlice::new(&header),
+            std::io::IoSlice::new(response),
+        ];
+        let mut remaining = &mut slices[..];
+        while !remaining.is_empty() {
+            let written = stream.write_vectored(remaining).await?;
+            if written == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            std::io::IoSlice::advance_slices(&mut remaining, written);
+        }
+    }
+    stream.flush().await?;
+    Ok(())
 }
 
 async fn execute_request_blocking(
@@ -920,14 +990,29 @@ fn fetch(
                     partition_maximum,
                 )
             };
-            match records {
+            let records = match records {
                 Ok(records) => {
-                    response.i16(NONE);
                     let (high_watermark, _) = coordinator
                         .list_offset(project, &topic, partition, -1)?
                         .ok_or_else(|| Error::internal("Kafka latest offset is unavailable"))?;
                     let high_watermark = i64::try_from(high_watermark)
                         .map_err(|_| Error::internal("Kafka high watermark exceeds i64"))?;
+                    // Fetching at the high watermark waits for new records; an offset beyond it
+                    // can never become readable, so the consumer must be told to reset.
+                    if offset > high_watermark {
+                        Err(Error::new(
+                            ErrorCode::RetentionExpired,
+                            "Kafka fetch offset is beyond the high watermark",
+                        ))
+                    } else {
+                        Ok((records, high_watermark))
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match records {
+                Ok((records, high_watermark)) => {
+                    response.i16(NONE);
                     response.i64(high_watermark);
                     if version >= FETCH_RECORD_BATCH_VERSION {
                         // No transactional batch is ever admitted, so every committed record is
@@ -1005,6 +1090,10 @@ fn fetch(
 struct FetchLimits {
     minimum_response_bytes: usize,
     maximum_data_bytes: usize,
+    /// Sum of the positive per-partition maxima the client declared, capped by
+    /// `maximum_data_bytes`. This sizes the up-front workspace; a response that grows past it
+    /// (an oversized first record) is accounted at its actual size before it is written.
+    declared_data_bytes: usize,
 }
 
 /// Consumes the request-level limits Fetch gained after v2 and validates them.
@@ -1115,15 +1204,17 @@ fn fetch_workspace_bytes(version: i16, body: &[u8]) -> Result<usize> {
     read_fetch_request_limits(version, &mut reader)?;
     let topic_count = reader.array_count()?;
     let limits = measure_fetch_request(version, topic_count, reader)?;
+    // The workspace follows the limits this request declares: the encoded response plus the
+    // decoded record copies storage hands back for it, both bounded by the request's own
+    // per-partition maxima. Storage still returns a first record larger than its partition hint
+    // so the consumer makes progress; such a response is accounted at its actual size before it
+    // is written. Reserving two whole frames for every fetch would let a few idle consumers
+    // exhaust the process broker budget.
     limits
-        .minimum_response_bytes
-        .checked_add(limits.maximum_data_bytes)
+        .declared_data_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(limits.minimum_response_bytes))
         .and_then(|bytes| bytes.checked_add(WRITER_ALLOCATION_QUANTUM))
-        // Storage intentionally returns the first record even when it exceeds a partition byte
-        // hint. Segment decoding can simultaneously retain one raw framed record and its decoded
-        // payload while the bounded wire response is resident, so both full-record copies are
-        // admitted independently before fetch begins.
-        .and_then(|bytes| bytes.checked_add(MAX_FRAME.saturating_mul(2)))
         .and_then(|bytes| bytes.checked_add(REQUEST_WORKSPACE_OVERHEAD))
         .ok_or_else(|| Error::internal("Kafka fetch workspace overflow"))
 }
@@ -1143,6 +1234,7 @@ fn measure_fetch_request_with_limit(
     response_limit: usize,
 ) -> Result<FetchLimits> {
     let mut minimum = std::mem::size_of::<i32>();
+    let mut declared = 0_usize;
     if version >= 1 {
         minimum = minimum
             .checked_add(std::mem::size_of::<i32>())
@@ -1182,6 +1274,7 @@ fn measure_fetch_request_with_limit(
             if offset < 0 || maximum <= 0 {
                 continue;
             }
+            declared = declared.saturating_add(usize::try_from(maximum).unwrap_or(usize::MAX));
         }
     }
     if minimum > response_limit {
@@ -1199,6 +1292,7 @@ fn measure_fetch_request_with_limit(
     Ok(FetchLimits {
         minimum_response_bytes: minimum,
         maximum_data_bytes,
+        declared_data_bytes: declared.min(maximum_data_bytes),
     })
 }
 
@@ -3339,6 +3433,35 @@ mod compression_tests {
     }
 
     #[test]
+    fn fetch_workspace_follows_declared_limits_so_many_consumers_fit() -> Result<()> {
+        // A typical consumer fetch: four partitions with a 1 MiB per-partition maximum.
+        let mut body = Writer::new();
+        body.i16(-1); // null client id
+        body.i32(-1); // replica id
+        body.i32(500); // max wait
+        body.i32(1); // min bytes
+        body.array_len(1);
+        body.string("events")?;
+        body.array_len(4);
+        for partition in 0..4 {
+            body.i32(partition);
+            body.i64(0);
+            body.i32(1024 * 1024);
+        }
+        let workspace = fetch_workspace_bytes(1, body.as_slice())?;
+        assert!(
+            workspace <= 16 * 1024 * 1024,
+            "fetch workspace must follow the request's limits, got {workspace} bytes"
+        );
+        let consumers = super::super::memory::process_broker_memory().maximum_bytes() / workspace;
+        assert!(
+            consumers >= 16,
+            "only {consumers} concurrent fetches fit the process budget"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn oversized_fetch_partition_array_is_rejected_before_response_allocation() -> Result<()> {
         let mut topics = Writer::new();
         topics.string("events")?;
@@ -4182,6 +4305,32 @@ mod compression_tests {
             );
             response.finish()?;
 
+            // At the high watermark a fetch is valid and empty; beyond it the consumer must be
+            // told to reset instead of long-polling forever.
+            for (offset, expected) in [(2_i64, NONE), (5_i64, OFFSET_OUT_OF_RANGE)] {
+                let mut fetch = Writer::new();
+                fetch.i32(-1);
+                fetch.i32(0);
+                fetch.i32(1);
+                fetch.i32(1024 * 1024);
+                fetch.i8(0);
+                fetch.array_len(1);
+                fetch.string("events")?;
+                fetch.array_len(1);
+                fetch.i32(0);
+                fetch.i64(offset);
+                fetch.i32(1024 * 1024);
+                let response =
+                    request(&mut client_io, 1, MAX_FETCH_VERSION, 4, fetch.as_slice()).await?;
+                let mut response = Reader::new(&response);
+                assert_eq!(response.i32()?, 0);
+                assert_eq!(response.array_count()?, 1);
+                assert_eq!(response.string()?, "events");
+                assert_eq!(response.array_count()?, 1);
+                assert_eq!(response.i32()?, 0);
+                assert_eq!(response.i16()?, expected, "fetch at offset {offset}");
+            }
+
             drop(client_io);
             server
                 .await
@@ -4424,5 +4573,106 @@ print(f"kafka-python={kafka.__version__}")
                 "kafka-python interoperability test timed out",
             )
         })?
+    }
+}
+
+#[cfg(test)]
+mod response_write_tests {
+    use super::*;
+    use std::{
+        io::IoSlice,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// Records every write call; vectored writes accept at most `chunk` bytes per call so the
+    /// partial-write loop is exercised.
+    struct Recorder {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+        chunk: usize,
+    }
+
+    impl AsyncWrite for Recorder {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.push(buffer.to_vec());
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffers: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut accepted = Vec::new();
+            for buffer in buffers {
+                let room = self.chunk - accepted.len();
+                accepted.extend_from_slice(&buffer[..buffer.len().min(room)]);
+                if accepted.len() == self.chunk {
+                    break;
+                }
+            }
+            let written = accepted.len();
+            self.writes.push(accepted);
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The bytes the former three-write sequence produced.
+    fn three_write_bytes(correlation: i32, body: &[u8]) -> Vec<u8> {
+        let mut expected = i32::try_from(body.len() + 4)
+            .expect("test body fits i32")
+            .to_be_bytes()
+            .to_vec();
+        expected.extend_from_slice(&correlation.to_be_bytes());
+        expected.extend_from_slice(body);
+        expected
+    }
+
+    #[tokio::test]
+    async fn response_bytes_are_unchanged_and_small_responses_take_one_write() -> Result<()> {
+        for (length, chunk) in [
+            (0_usize, 1 << 20),
+            (10, 1 << 20),
+            (SINGLE_WRITE_RESPONSE_BYTES, 1 << 20),
+            (SINGLE_WRITE_RESPONSE_BYTES + 1, 1 << 20),
+            (3 * 1024 * 1024 + 7, 100_003),
+        ] {
+            let body = (0..length).map(|index| index as u8).collect::<Vec<_>>();
+            let mut recorder = Recorder {
+                writes: Vec::new(),
+                flushes: 0,
+                chunk,
+            };
+            let framed = i32::try_from(body.len() + 4).expect("test body fits i32");
+            write_response(&mut recorder, framed, 0x0102_0304, &body).await?;
+            assert_eq!(
+                recorder.writes.concat(),
+                three_write_bytes(0x0102_0304, &body),
+                "response of {length} bytes"
+            );
+            assert_eq!(recorder.flushes, 1);
+            if length + 8 <= chunk {
+                assert_eq!(recorder.writes.len(), 1, "response of {length} bytes");
+            }
+        }
+        Ok(())
     }
 }

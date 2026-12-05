@@ -1009,7 +1009,29 @@ fn projection_depends_on_input_order(projection: &Projection) -> bool {
     projection
         .items
         .iter()
-        .any(|item| expression_contains_function(&item.expression, "collect"))
+        .any(|item| expression_depends_on_input_order(&item.expression))
+}
+
+/// True when evaluating `expression` over a group can observe the order of its input rows.
+///
+/// Fail-closed: `collect` anywhere in the tree (including under indexing, slicing, CASE, list
+/// functions, and comprehensions) preserves input order in its result, and subqueries or
+/// internal envelopes are not inspected, so all of them keep a preceding sort.
+fn expression_depends_on_input_order(expression: &Expression) -> bool {
+    match expression {
+        Expression::Function { name, .. }
+            if name
+                .last()
+                .is_some_and(|name| name.eq_ignore_ascii_case("collect"))
+                || name.first().is_some_and(|part| part.starts_with('\0')) =>
+        {
+            true
+        }
+        Expression::ExistentialSubquery(_) | Expression::Star => true,
+        _ => super::expression::children(expression)
+            .into_iter()
+            .any(expression_depends_on_input_order),
+    }
 }
 
 fn expression_contains_aggregate(expression: &Expression) -> bool {
@@ -1054,37 +1076,15 @@ fn expression_contains_aggregate(expression: &Expression) -> bool {
     }
 }
 
-fn expression_contains_function(expression: &Expression, wanted: &str) -> bool {
-    match expression {
-        Expression::Function {
-            name, arguments, ..
-        } => {
-            name.last()
-                .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
-                || arguments
-                    .iter()
-                    .any(|argument| expression_contains_function(argument, wanted))
-        }
-        Expression::Unary { operand, .. }
-        | Expression::Property(operand, _)
-        | Expression::IsNull {
-            expression: operand,
-            ..
-        } => expression_contains_function(operand, wanted),
-        Expression::Binary { left, right, .. } => {
-            expression_contains_function(left, wanted)
-                || expression_contains_function(right, wanted)
-        }
-        Expression::List(values) => values
-            .iter()
-            .any(|value| expression_contains_function(value, wanted)),
-        Expression::Map(values) => values
-            .iter()
-            .any(|(_, value)| expression_contains_function(value, wanted)),
-        _ => false,
-    }
-}
-
+/// Removes `keep_scope` projection items (LET bindings and materialized WITH aliases) whose
+/// output no later operator can observe.
+///
+/// The analysis is deliberately fail-closed. It walks backwards collecting every variable a later
+/// operator reads. An operator it does not model exactly (writes, procedures, temporal and vector
+/// clauses), a `*` projection, or an expression whose scope references are not visible to the
+/// generic walker (existential subqueries and internal pattern envelopes) makes every earlier
+/// binding required, and pruning stops there. Keeping a dead binding costs one projected column;
+/// dropping a live one changes query results.
 fn prune_dead_scope_projections(mut operators: Vec<PhysicalOperator>) -> Vec<PhysicalOperator> {
     let mut required = BTreeSet::new();
     let mut keep = vec![true; operators.len()];
@@ -1094,6 +1094,7 @@ fn prune_dead_scope_projections(mut operators: Vec<PhysicalOperator>) -> Vec<Phy
                 keep_scope: true,
                 projection,
             } if !projection.distinct => {
+                let mut scope_opaque = false;
                 projection.items.retain(|item| {
                     let output = item.alias.as_ref().or_else(|| match &item.expression {
                         Expression::Variable(variable) => Some(variable),
@@ -1102,6 +1103,9 @@ fn prune_dead_scope_projections(mut operators: Vec<PhysicalOperator>) -> Vec<Phy
                     let removable = output.is_some_and(|name| !required.contains(name))
                         && expression_is_total_for_dead_elimination(&item.expression);
                     if !removable {
+                        if expression_has_opaque_scope_reference(&item.expression) {
+                            scope_opaque = true;
+                        }
                         required.extend(expression_variables(&item.expression));
                     }
                     !removable
@@ -1109,8 +1113,14 @@ fn prune_dead_scope_projections(mut operators: Vec<PhysicalOperator>) -> Vec<Phy
                 if projection.items.is_empty() {
                     keep[position] = false;
                 }
+                if scope_opaque {
+                    break;
+                }
             }
-            operator => required.extend(operator_referenced_variables(operator)),
+            operator => match operator_referenced_variables(operator) {
+                Some(variables) => required.extend(variables),
+                None => break,
+            },
         }
     }
     operators
@@ -1124,23 +1134,119 @@ fn expression_is_total_for_dead_elimination(expression: &Expression) -> bool {
     matches!(expression, Expression::Literal(_) | Expression::Variable(_))
 }
 
-fn operator_referenced_variables(operator: &PhysicalOperator) -> BTreeSet<String> {
+/// True when `expression` may read scope variables that `expression_variables` cannot report:
+/// `*`, existential subquery bodies, and internal NUL-prefixed envelopes (pattern predicates,
+/// pattern comprehensions, entity label predicates) that store variable names as data.
+pub(crate) fn expression_has_opaque_scope_reference(expression: &Expression) -> bool {
+    match expression {
+        Expression::Star | Expression::ExistentialSubquery(_) => true,
+        Expression::Function { name, .. }
+            if name.first().is_some_and(|part| part.starts_with('\0')) =>
+        {
+            true
+        }
+        _ => super::expression::children(expression)
+            .into_iter()
+            .any(expression_has_opaque_scope_reference),
+    }
+}
+
+/// Whether any of `operators` (the rest of a sequence) may read `name` from the rows it receives.
+///
+/// Fail-closed like dead-binding pruning: an operator that is not modelled exactly, a `*`
+/// projection, an opaque subquery, or a DISTINCT that keeps the whole scope counts as a read. A
+/// projection that drops the scope without reading `name` ends its lifetime.
+pub(crate) fn variable_read_after(operators: &[PhysicalOperator], name: &str) -> bool {
+    for operator in operators {
+        if let PhysicalOperator::Project {
+            keep_scope: true,
+            projection,
+        } = operator
+            && projection.distinct
+        {
+            return true;
+        }
+        match operator_referenced_variables(operator) {
+            None => return true,
+            Some(variables) if variables.contains(name) => return true,
+            Some(_) => {}
+        }
+        if matches!(
+            operator,
+            PhysicalOperator::Project {
+                keep_scope: false,
+                ..
+            }
+        ) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Variables a non-pruned operator reads from the incoming scope, or `None` when the operator is
+/// not modelled exactly and must be treated as reading the whole scope.
+fn operator_referenced_variables(operator: &PhysicalOperator) -> Option<BTreeSet<String>> {
+    let expressions_variables = |expressions: &mut dyn Iterator<Item = &Expression>| {
+        let mut variables = BTreeSet::new();
+        for expression in expressions {
+            if expression_has_opaque_scope_reference(expression) {
+                return None;
+            }
+            variables.extend(expression_variables(expression));
+        }
+        Some(variables)
+    };
     match operator {
         PhysicalOperator::Filter(expression)
         | PhysicalOperator::Unwind { expression, .. }
         | PhysicalOperator::Skip(expression)
-        | PhysicalOperator::Limit(expression) => expression_variables(expression),
-        PhysicalOperator::Project { projection, .. } => projection
-            .items
-            .iter()
-            .flat_map(|item| expression_variables(&item.expression))
-            .collect(),
-        PhysicalOperator::Sort(items) | PhysicalOperator::TopK { items, .. } => items
-            .iter()
-            .flat_map(|item| expression_variables(&item.expression))
-            .collect(),
-        PhysicalOperator::ScanPattern { pattern, .. } => pattern_external_requirements(pattern),
-        _ => BTreeSet::new(),
+        | PhysicalOperator::Limit(expression) => {
+            expressions_variables(&mut std::iter::once(expression))
+        }
+        PhysicalOperator::Project { projection, .. } => {
+            expressions_variables(&mut projection.items.iter().map(|item| &item.expression))
+        }
+        PhysicalOperator::Sort(items) | PhysicalOperator::TopK { items, .. } => {
+            expressions_variables(&mut items.iter().map(|item| &item.expression))
+        }
+        PhysicalOperator::ScanPattern {
+            pattern, access, ..
+        } => {
+            let access_expressions: Vec<&Expression> = match access {
+                ScanAccessPath::Unspecified
+                | ScanAccessPath::BoundVariable
+                | ScanAccessPath::AllNodes
+                | ScanAccessPath::Label { .. } => Vec::new(),
+                ScanAccessPath::StableId { value, .. }
+                | ScanAccessPath::ResidentProperty { value, .. } => vec![value],
+                ScanAccessPath::EqualityIndex { values, .. } => {
+                    values.iter().map(|(_, value)| value).collect()
+                }
+            };
+            let property_expressions = pattern
+                .start
+                .properties
+                .iter()
+                .chain(pattern.steps.iter().flat_map(|step| {
+                    step.relationship
+                        .properties
+                        .iter()
+                        .chain(step.node.properties.iter())
+                }))
+                .map(|(_, expression)| expression);
+            let mut variables = expressions_variables(
+                &mut access_expressions.into_iter().chain(property_expressions),
+            )?;
+            // A pattern variable that is already bound (for example by LET) constrains the
+            // match, so every pattern variable counts as a read of the incoming scope.
+            variables.extend(pattern_variables(pattern));
+            Some(variables)
+        }
+        PhysicalOperator::Finish
+        | PhysicalOperator::OptionalPredicateBoundary
+        | PhysicalOperator::CardinalityCheckpoint { .. } => Some(BTreeSet::new()),
+        _ => None,
     }
 }
 
@@ -3018,10 +3124,12 @@ mod tests {
     use ordered_float::OrderedFloat;
     use tokio_util::sync::CancellationToken;
 
+    #[cfg(feature = "legacy-graph")]
+    use crate::execution::{ExecutionBackend, ResidentSortRequest};
     use crate::{
         Bookmark, EdgeId, Error, ErrorCode, Layer, NodeId, ProjectId, Result,
         cypher::{ExecutionContext, QueryEngine, ResultValue, bind, parse, plan},
-        execution::{CpuBackend, ExecutionBackend, ResidentSortRequest},
+        execution::CpuBackend,
         graph::{
             EdgeInput, GraphIndexDefinition, GraphIndexKind, GraphMutation, GraphStore,
             IndexCatalog, NodeInput,
@@ -3212,6 +3320,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn with_orderby1_static_distinct_top_one_uses_the_native_sorter() -> Result<()> {
         let graph = GraphStore::default();
@@ -3337,6 +3446,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn with_orderby1_static_distinct_rewrite_keeps_neighbors_fail_closed() -> Result<()> {
         let graph = GraphStore::default();
@@ -3366,6 +3476,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn return_orderby2_unique_node_distinct_uses_the_native_row_sorter() -> Result<()> {
         let graph = GraphStore::default();
@@ -3446,6 +3557,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn metal_static_union_tck_cases_use_the_native_literal_relation() -> Result<()> {
         let graph = GraphStore::default();
@@ -3550,6 +3662,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn metal_static_union_keeps_dynamic_or_heterogeneous_relations_fail_closed() -> Result<()> {
         let graph = GraphStore::default();
@@ -3569,6 +3682,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-graph")]
     #[test]
     fn with1_path_identity_boundary_exposes_existing_native_path_compiler() -> Result<()> {
         let graph = GraphStore::default();

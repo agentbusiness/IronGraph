@@ -1,8 +1,11 @@
 //! Public graph database protocols.
 
 mod bolt;
+mod listener;
 mod ndjson;
 mod query;
+
+pub(crate) use listener::pause_after_accept_error;
 
 pub use bolt::{BoltServer, BoltSession, PackStreamValue};
 pub use ndjson::{NdjsonBody, NdjsonSender, ndjson_channel};

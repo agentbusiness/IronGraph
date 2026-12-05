@@ -307,6 +307,7 @@ fn procedure_state(graph: &GraphStore) -> ExecutionState<'_> {
         resident_backend: None,
         allow_context_backend: false,
         existential_subquery_depth: 0,
+        existential_plans: std::collections::HashMap::new(),
         initial_scan_cap: None,
     }
 }
@@ -802,6 +803,7 @@ fn procedure_streaming_contract_cancel_between_actual_emitted_fields() -> Result
         resident_backend: None,
         allow_context_backend: false,
         existential_subquery_depth: 0,
+        existential_plans: std::collections::HashMap::new(),
         initial_scan_cap: None,
     };
     let (outgoing, incoming, nodes, ordinals) =

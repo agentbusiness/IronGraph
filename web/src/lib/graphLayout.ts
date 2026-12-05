@@ -83,23 +83,25 @@ export function createLayoutRunner({ analysis, display, dimensions = 2, onChange
   let killed = false;
   const requestId = 1;
 
-  const applyPositions = (positions: Float32Array) => {
-    display.updateEachNodeAttributes((id, attributes) => {
+  // Mutates each node's attribute object in place and returns it: graphology still emits its
+  // update event, while a fresh object per node per frame made large scenes stutter in GC.
+  const moveInPlace =
+    (positions: Float32Array) =>
+    <T extends { x: number; y: number; z?: number }>(id: string, attributes: T): T => {
       const at = index.get(id);
       if (at === undefined) return attributes;
-      const moved = { ...attributes, x: positions[at * dimensions] ?? attributes.x, y: positions[at * dimensions + 1] ?? attributes.y };
-      if (dimensions === 3) moved.z = positions[at * dimensions + 2] ?? attributes.z;
-      return moved;
-    });
+      attributes.x = positions[at * dimensions] ?? attributes.x;
+      attributes.y = positions[at * dimensions + 1] ?? attributes.y;
+      if (dimensions === 3) attributes.z = positions[at * dimensions + 2] ?? attributes.z;
+      return attributes;
+    };
+
+  const applyPositions = (positions: Float32Array) => {
+    const move = moveInPlace(positions);
+    display.updateEachNodeAttributes(move);
     // The projection keeps the same coordinates, so whatever runs next — a merge, a re-style —
     // seeds from where the user last saw the nodes rather than from a stale snapshot.
-    analysis.updateEachNodeAttributes((id, attributes) => {
-      const at = index.get(id);
-      if (at === undefined) return attributes;
-      const moved = { ...attributes, x: positions[at * dimensions] ?? attributes.x, y: positions[at * dimensions + 1] ?? attributes.y };
-      if (dimensions === 3) moved.z = positions[at * dimensions + 2] ?? attributes.z;
-      return moved;
-    });
+    analysis.updateEachNodeAttributes(move);
   };
 
   const paint = () => {
