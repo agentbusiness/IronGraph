@@ -1,7 +1,7 @@
 {
   "name": "irongraph-web",
   "private": true,
-  "version": "0.1.15",
+  "version": "0.1.16",
   "type": "module",
   "packageManager": "npm@10.9.4",
   "engines": {
