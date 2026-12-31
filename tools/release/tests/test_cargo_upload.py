@@ -30,7 +30,7 @@ authors = ["IronGraph"]
 keywords = ["database"]
 categories = ["database"]
 links = "irongraph_ffi"
-rust-version = "1.94"
+rust-version = "1.99.1"
 [dependencies.renamed]
 package = "original"
 version = "1.2"
@@ -117,7 +117,7 @@ class CargoUploadTests(unittest.TestCase):
         self.assertEqual(metadata["readme_file"], "README.md")
         self.assertEqual(metadata["license_file"], "LICENSE.txt")
         self.assertIsNone(metadata["license"])
-        self.assertEqual(metadata["rust_version"], "1.94")
+        self.assertEqual(metadata["rust_version"], "1.99.1")
         self.assertEqual(metadata["links"], "irongraph_ffi")
         self.assertEqual(metadata["features"]["extra"], ["dep:renamed", "renamed?/one"])
         self.assertEqual(metadata["badges"], {"maintenance": {"status": "actively-developed"}})

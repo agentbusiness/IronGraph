@@ -899,10 +899,14 @@ mod tests {
             .self_signed(&key)
             .map_err(|error| Error::internal(error.to_string()))?;
         let private_key = PrivatePkcs8KeyDer::from(key.serialize_der());
-        let server = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate.der().clone()], private_key.into())
-            .map_err(|error| Error::internal(error.to_string()))?;
+        let server = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::internal(error.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.der().clone()], private_key.into())
+        .map_err(|error| Error::internal(error.to_string()))?;
         Ok(Arc::new(server))
     }
 
@@ -979,7 +983,7 @@ mod tests {
         let (_directory, database) = test_database()?;
         let application = remote_query_application(database)?;
         for path in ["/query", "/unsupported"] {
-            let response = application
+            let Ok(response) = application
                 .clone()
                 .oneshot(
                     Request::builder()
@@ -988,8 +992,7 @@ mod tests {
                         .body(Body::empty())
                         .map_err(|error| Error::internal(error.to_string()))?,
                 )
-                .await
-                .map_err(|error| Error::internal(error.to_string()))?;
+                .await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
         Ok(())
@@ -1032,10 +1035,7 @@ mod tests {
             project,
             connection_id: ConnectionId::new(),
         }));
-        let response = application
-            .oneshot(request)
-            .await
-            .map_err(|error| Error::internal(error.to_string()))?;
+        let Ok(response) = application.oneshot(request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = tokio::time::timeout(
             Duration::from_secs(10),

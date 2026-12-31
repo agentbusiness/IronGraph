@@ -2,13 +2,13 @@
 name = "irongraph-embedding"
 version = "0.1.15"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.99.1"
 publish = false
 
 [features]
 default = ["accelerator"]
 # Automatic local text-embedding runtime.
-accelerator = ["dep:candle-core", "dep:candle-nn", "dep:irongraph-artifact-loader", "dep:tokenizers", "irongraph-graph/accelerator", "irongraph-gpu/accelerator"]
+accelerator = ["dep:candle-core", "dep:candle-nn", "dep:irongraph-artifact-loader", "dep:memmap2", "dep:parking_lot", "dep:serde_json", "dep:tokenizers", "irongraph-graph/accelerator", "irongraph-gpu/accelerator"]
 metal = ["accelerator"]
 cuda = ["accelerator", "candle-core/cuda", "candle-nn/cuda", "dep:cudarc", "irongraph-gpu/cuda"]
 
@@ -19,11 +19,11 @@ irongraph-graph = { path = "../graph" }
 irongraph-gpu = { path = "../gpu", default-features = false }
 blake3 = { workspace = true }
 libc = { workspace = true }
-memmap2 = { workspace = true }
-parking_lot = { version = "0.12.5", features = ["serde"] }
+memmap2 = { workspace = true, optional = true }
+parking_lot = { version = "0.12.5", features = ["serde"], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.149"
+serde_json = { version = "1.0.149", optional = true }
 sha2 = { workspace = true }
 tokio-util = { version = "0.7.20", features = ["codec", "io", "rt"] }
 tracing = "0.1.44"
@@ -43,4 +43,5 @@ candle-nn = { workspace = true, optional = true }
 cudarc = { version = "0.19.8", optional = true, default-features = false, features = ["cuda-version-from-build-system", "dynamic-loading", "fallback-latest", "nvrtc"] }
 
 [dev-dependencies]
+serde_json = "1.0.149"
 tempfile = "3.24.0"

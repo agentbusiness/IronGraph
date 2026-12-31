@@ -927,8 +927,9 @@ mod tests {
         let rotation = Rotation::new(31, &token)?;
         let repeat = Rotation::new(31, &token)?;
         assert_eq!(rotation.rows, repeat.rows);
-        for (i, row) in rotation.rows.chunks_exact(31).enumerate() {
-            for (j, other) in rotation.rows.chunks_exact(31).enumerate() {
+        let (rows, _) = rotation.rows.as_chunks::<31>();
+        for (i, row) in rows.iter().enumerate() {
+            for (j, other) in rows.iter().enumerate() {
                 let dot = row.iter().zip(other).map(|(a, b)| a * b).sum::<f64>();
                 assert!((dot - if i == j { 1.0 } else { 0.0 }).abs() < 1e-12);
             }

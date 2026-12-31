@@ -304,7 +304,8 @@ class ReleaseTests(unittest.TestCase):
         source = stage / "source"
         source.mkdir(parents=True)
         (source / "Cargo.toml").write_text((self.root / "Cargo.toml").read_text())
-        with patch.object(release, "TARGETS", {}), patch.object(release, "ROOT", self.root), \
+        with patch.object(release, "TARGETS", {}), patch.object(release, "MOBILE_TARGETS", ()), \
+             patch.object(release, "ROOT", self.root), \
              patch.object(release, "ensure_console"), patch.object(release, "run") as execute:
             release.build_matrix(stage, {})
             release.build_matrix(stage, {})

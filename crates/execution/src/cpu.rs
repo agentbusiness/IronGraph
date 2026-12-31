@@ -21965,10 +21965,7 @@ fn parse_resident_temporal_string(
             )
         }
         super::ResidentTemporalValueFunction::DateTime => parse_resident_iso_datetime(text, epoch)
-            .map_or(
-                ResidentTemporalValue::InvalidArgument,
-                std::convert::identity,
-            ),
+            .unwrap_or(ResidentTemporalValue::InvalidArgument),
         super::ResidentTemporalValueFunction::Duration => parse_resident_iso_duration(text).map_or(
             ResidentTemporalValue::InvalidArgument,
             |(months, days, seconds, nanos)| ResidentTemporalValue::Duration {

@@ -2,7 +2,7 @@
 name = "irongraph-artifact-loader"
 version = "0.1.15"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.99.1"
 publish = false
 
 [dependencies]

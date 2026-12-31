@@ -91,7 +91,8 @@ impl DocumentList {
         if bytes.len() != expected {
             return Err(invalid());
         }
-        for value in bytes[10..].chunks_exact(9) {
+        let (values, _) = bytes[10..].as_chunks::<9>();
+        for value in values {
             match value[0] {
                 INTEGER => {}
                 FLOAT
@@ -100,7 +101,7 @@ impl DocumentList {
                 _ => return Err(invalid()),
             }
         }
-        Ok(bytes[10..].chunks_exact(9).map(|value| {
+        Ok(values.iter().map(|value| {
             let mut encoded = [0_u8; 8];
             encoded.copy_from_slice(&value[1..]);
             if value[0] == INTEGER {

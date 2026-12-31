@@ -649,7 +649,7 @@ impl<K: Hash + Eq + Clone> Postings<K> {
             };
             if rows
                 .writers
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |writers| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |writers| {
                     (writers < CLOSED).then_some(writers + 1)
                 })
                 .is_err()

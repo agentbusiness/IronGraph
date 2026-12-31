@@ -87,7 +87,7 @@ Launcher state, logs, and runtime binaries live outside npm's package cache. Set
 `IRONGRAPH_CLI_HOME` to change their parent directory; this does not move your database or the
 embedding model cache. Use the same setting for every launcher command managing that instance.
 
-From a source checkout with Rust 1.94 or later installed, select model and rebuildable
+From a source checkout with Rust 1.99.1 or later installed, select model and rebuildable
 vector-cache directories separately for each application:
 
 ```sh

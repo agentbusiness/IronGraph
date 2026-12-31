@@ -124,7 +124,7 @@ distribution. The supported package identities are:
 | --- | --- | --- |
 | Python 3.9+ | `irongraph` | Embedded and remote |
 | Node.js 20.17+ | `@irongraph/node` | Embedded and remote |
-| Rust 1.94 | IronGraph Rust libraries supplied with the distribution | Embedded and remote |
+| Rust 1.99.1 | IronGraph Rust libraries supplied with the distribution | Embedded and remote |
 | Browser or React | `@irongraph/client` | Remote only |
 
 For example, after you configure the official package source:

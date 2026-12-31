@@ -38,9 +38,14 @@ fn configure() -> Result<(), Box<dyn std::error::Error>> {
     let target = env::var("TARGET")?;
     if !matches!(
         target.as_str(),
-        "aarch64-apple-darwin" | "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu"
+        "aarch64-apple-darwin"
+            | "aarch64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-gnu"
+            | "aarch64-apple-ios"
+            | "aarch64-apple-ios-sim"
+            | "aarch64-linux-android"
     ) {
-        return Err(format!("unsupported target {target}; supported targets are macOS ARM64 and glibc Linux ARM64/AMD64").into());
+        return Err(format!("unsupported target {target}; supported targets are macOS ARM64, glibc Linux ARM64/AMD64, iOS ARM64 device/simulator, and Android ARM64").into());
     }
     let native_dir = if let Some(directory) = env::var_os("IRONGRAPH_NATIVE_DIR") {
         let directory = fs::canonicalize(directory)?;
@@ -98,7 +103,7 @@ fn configure() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("cargo:rustc-link-search=native={}", native_dir.display());
     println!("cargo:rustc-link-lib=static=irongraph_ffi");
-    if target.ends_with("apple-darwin") {
+    if target.contains("-apple-") {
         for framework in [
             "Security",
             "CoreFoundation",
@@ -112,6 +117,10 @@ fn configure() -> Result<(), Box<dyn std::error::Error>> {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         for library in ["objc", "iconv", "System", "c", "m"] {
+            println!("cargo:rustc-link-lib={library}");
+        }
+    } else if target == "aarch64-linux-android" {
+        for library in ["log", "unwind", "dl", "m", "c"] {
             println!("cargo:rustc-link-lib={library}");
         }
     } else {

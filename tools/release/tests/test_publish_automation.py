@@ -93,7 +93,8 @@ class PublishAutomationTests(unittest.TestCase):
     def test_packaging_only_matrix_skips_product_test_commands(self):
         source = self.root / "source"
         source.mkdir()
-        with patch.object(release, "TARGETS", {}), patch.object(release, "ROOT", self.root), \
+        with patch.object(release, "TARGETS", {}), patch.object(release, "MOBILE_TARGETS", ()), \
+             patch.object(release, "ROOT", self.root), \
              patch.object(release, "ensure_console"), patch.object(release, "run") as command:
             release.build_matrix(self.root, {"packaging_only": True})
         command.assert_not_called()
@@ -166,14 +167,17 @@ class PublishAutomationTests(unittest.TestCase):
         with patch.object(release.urllib.request, "urlopen", side_effect=error), self.assertRaisesRegex(release.ReleaseError, "GitHub POST"):
             release.github(self.config, "/repos/fixture/releases", "POST", {})
 
-    def test_github_publishes_only_after_all_three_assets_match(self):
+    def test_github_publishes_only_after_all_native_assets_match(self):
         publication = self.root / "publish"
         publication.mkdir()
         (publication / "README.md").write_text("IronGraph release")
         assets = []
-        for target in release.TARGETS:
-            path = publication / f"libirongraph_ffi-{target}.a"
-            path.write_bytes(b"!<arch>\n")
+        names = {f"libirongraph_ffi-{target}.a" for target in release.NATIVE_TARGETS}
+        names.update(f"THIRD_PARTY_NOTICES-{target}.txt" for target in release.NATIVE_TARGETS)
+        names.add("native-manifest.json")
+        for name in sorted(names):
+            path = publication / name
+            path.write_bytes(b"!<arch>\n" if name.endswith(".a") else b"public metadata")
             assets.append({"name": path.name, "size": path.stat().st_size, "digest": "sha256:" + release.sha256(path),
                            "browser_download_url": "https://github.com/agentbusiness/IronGraph/releases/download/v0.1.10/" + path.name})
         state = {"version": "0.1.10", "checksums": {p.name: release.sha256(p) for p in publication.iterdir()}}
@@ -189,7 +193,7 @@ class PublishAutomationTests(unittest.TestCase):
              patch.object(release, "verify_public_download", side_effect=lambda *args: events.append("download")), \
              patch.object(release, "venv_python", return_value="python"), patch.object(release, "run"):
             release.publish(self.root, self.config, state)
-        self.assertEqual(events, ["upload"] * 3 + ["publish"] + ["download"] * 3)
+        self.assertEqual(events, ["upload"] * len(names) + ["publish"] + ["download"] * len(names))
         assets[0]["digest"] = "sha256:wrong"
         events.clear()
         with patch.object(release, "prepare_binary_repository"), patch.object(release, "github", side_effect=github), \

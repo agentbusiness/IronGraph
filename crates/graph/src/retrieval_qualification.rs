@@ -38,7 +38,7 @@ fn retrieval_cost_scorecard() -> Result<()> {
             let vector = index
                 .vector_for(id)
                 .ok_or_else(|| Error::internal("codec fixture absent"))?;
-            for pair in vector.chunks_exact(2) {
+            for pair in vector.as_chunks::<2>().0 {
                 let code = |value: f32| ((value / step).round().clamp(-7.0, 8.0) as i8 + 7) as u8;
                 packed.push(code(pair[0]) | (code(pair[1]) << 4));
             }
@@ -58,7 +58,7 @@ fn retrieval_cost_scorecard() -> Result<()> {
             for (id, codes) in packed.chunks_exact(dimensions / 2).enumerate() {
                 let score = codes
                     .iter()
-                    .zip(query.chunks_exact(2))
+                    .zip(query.as_chunks::<2>().0)
                     .map(|(bits, q)| {
                         let a = (bits & 15) as i8 - 7;
                         let b = (bits >> 4) as i8 - 7;

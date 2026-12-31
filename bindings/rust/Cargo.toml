@@ -2,7 +2,7 @@
 name = "irongraph-sdk"
 version = "0.1.15"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.99.1"
 description = "Embed a CPU graph database in Rust with asynchronous GPU text embeddings, Cypher, vector search, streaming, and queues."
 license = "Apache-2.0"
 repository = "https://github.com/agentbusiness/IronGraph"

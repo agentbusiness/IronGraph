@@ -292,8 +292,13 @@ impl ApiClient {
             .timeout(None)
             .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .identity(identity);
-        for authority in authorities {
-            builder = builder.add_root_certificate(authority);
+        if cfg!(target_os = "android") {
+            // Android's platform verifier cannot merge additional roots.
+            builder = builder.tls_certs_only(authorities);
+        } else {
+            for authority in authorities {
+                builder = builder.add_root_certificate(authority);
+            }
         }
         Ok(Self {
             endpoint,

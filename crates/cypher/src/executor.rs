@@ -5094,7 +5094,7 @@ fn expression_tree_contains(
             alternatives,
             default,
         } => {
-            operand.as_deref().is_some_and(&recurse)
+            operand.as_deref().is_some_and(recurse)
                 || alternatives
                     .iter()
                     .any(|alternative| recurse(&alternative.when) || recurse(&alternative.then))
@@ -5107,7 +5107,7 @@ fn expression_tree_contains(
             ..
         } => {
             recurse(list)
-                || local_predicate.as_deref().is_some_and(&recurse)
+                || local_predicate.as_deref().is_some_and(recurse)
                 || projection.as_deref().is_some_and(recurse)
         }
         Expression::Reduce {
@@ -5135,7 +5135,7 @@ fn expression_tree_contains(
             end,
         } => {
             recurse(expression)
-                || start.as_deref().is_some_and(&recurse)
+                || start.as_deref().is_some_and(recurse)
                 || end.as_deref().is_some_and(recurse)
         }
         Expression::Literal(_)

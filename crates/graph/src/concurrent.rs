@@ -1176,7 +1176,7 @@ impl AdjacencyCursor {
 
 fn next_stamp(counter: &AtomicU64) -> Result<u64> {
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
         .map(|v| v + 1)
         .map_err(|_| budget("allocation identity stamp exhausted"))
 }
@@ -1484,7 +1484,7 @@ impl GraphStore {
     pub fn reserve_node_id(&self, minimum: u64) -> Result<NodeId> {
         self.0
             .next_node_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.max(minimum).checked_add(1)
             })
             .map(|next| NodeId(next.max(minimum)))
@@ -1493,7 +1493,7 @@ impl GraphStore {
     pub fn reserve_edge_id(&self, minimum: u64) -> Result<EdgeId> {
         self.0
             .next_edge_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.max(minimum).checked_add(1)
             })
             .map(|next| EdgeId(next.max(minimum)))
@@ -2212,7 +2212,16 @@ impl GraphStore {
                 };
                 if old_name.is_some_and(|old| old.as_ref() != name)
                     || old_id.is_some_and(|old| old != id)
-                    || schemas.get(&(kind, id)).is_some_and(|old| old != name)
+                {
+                    // A concurrent write can claim a provisional schema ID while this
+                    // statement is planning. Replan against the current canonical catalog.
+                    return Err(Error::retryable(
+                        ErrorCode::TransactionConflict,
+                        "schema name or ID already assigned",
+                        None,
+                    ));
+                }
+                if schemas.get(&(kind, id)).is_some_and(|old| old != name)
                     || names
                         .get(&(kind, name.clone()))
                         .is_some_and(|old| *old != id)
@@ -4587,6 +4596,50 @@ mod tests {
                 .and_then(|node| node.property(property)),
             Some(ScalarValue::Integer(1))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_schema_assignments_retry_but_conflicting_batch_declarations_do_not() -> Result<()> {
+        for kind in 0..3 {
+            let declare = |name: &str, id| match kind {
+                0 => GraphMutation::DeclareLabel {
+                    name: name.to_owned(),
+                    id: LabelId(id),
+                },
+                1 => GraphMutation::DeclareProperty {
+                    name: name.to_owned(),
+                    id: PropertyId(id),
+                },
+                _ => GraphMutation::DeclareRelationshipType {
+                    name: name.to_owned(),
+                    id: RelationshipTypeId(id),
+                },
+            };
+            let graph = GraphStore::default();
+            graph.apply(declare("existing", 0))?;
+            for mutation in [declare("other", 0), declare("existing", 1)] {
+                let error = graph
+                    .validate_mutations(&[mutation])
+                    .expect_err("stale schema assignment must fail before publication");
+                assert_eq!(error.code, ErrorCode::TransactionConflict);
+                assert!(error.retryable);
+            }
+            graph.validate_mutations(&[declare("existing", 0)])?;
+            let empty = GraphStore::default();
+            for mutations in [
+                [declare("first", 0), declare("second", 0)],
+                [declare("same", 0), declare("same", 1)],
+            ] {
+                let error = empty
+                    .validate_mutations(&mutations)
+                    .expect_err("conflicting batch declarations cannot be repaired by retry");
+                assert_eq!(error.code, ErrorCode::TransactionConflict);
+                assert!(!error.retryable);
+            }
+            graph.validate_structure()?;
+            empty.validate_structure()?;
+        }
         Ok(())
     }
 

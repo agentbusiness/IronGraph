@@ -29,6 +29,8 @@ DECLARATIONS = {
     ("malloc_buf", "0.0.6"): ("Cargo.toml", "d87624d9d117489bd49dbaeb70077a0721e00ac2a76eb371faec818a92da5661", "MIT"),
     ("crc32c", "0.6.8"): ("Cargo.toml.orig", "99342c77e539bf3d549262dadd7d7ed646ce309b6dabde67a5a35b7c0faaca31", "Apache-2.0"),
     ("usize_cast", "1.1.0"): ("Cargo.toml.orig", "ece3b36fb104424fb82357383277aea2e5d9f757e965a64cc15bccffc157d585", "Apache-2.0"),
+    ("rustls-platform-verifier-android", "0.1.1"): (
+        "Cargo.toml.orig", "06142c21559d66a76c8740d8c505a2f7ed9078c45e7baee49dac58a131362640", "Apache-2.0"),
 }
 SPDX_COMMIT = "d46e94e2c78ceede1cfc63cfa0396472d2798d4c"  # SPDX license-list-data v3.27.0
 SPDX_TEXT_SHA256 = {
@@ -87,9 +89,9 @@ def _cached(url, cache, git_blob=None):
     return data
 
 
-def _selected_packages(metadata):
+def _selected_packages(metadata, root_packages=ROOT_PACKAGES):
     packages = {package["id"]: package for package in metadata["packages"]}
-    roots = {identifier for identifier, package in packages.items() if package["name"] in ROOT_PACKAGES}
+    roots = {identifier for identifier, package in packages.items() if package["name"] in root_packages}
     resolve = metadata.get("resolve")
     if not roots or not resolve:
         return list(packages.values())
@@ -294,7 +296,7 @@ def _stdlib(env=None):
             "files": [record]}
 
 
-def collect(metadata: dict, cache: Path, env=None) -> tuple[str, list]:
+def collect(metadata: dict, cache: Path, env=None, root_packages=ROOT_PACKAGES) -> tuple[str, list]:
     """Collect normal/build dependency notices from target-filtered Cargo metadata.
 
     All declarations and alternative licenses are retained verbatim. No license expression is
@@ -302,7 +304,7 @@ def collect(metadata: dict, cache: Path, env=None) -> tuple[str, list]:
     Inventory file checksums describe the original bytes, including original HTML for rust-docs.
     """
     components, failures = [], []
-    for package in sorted(_selected_packages(metadata), key=lambda item: (item["name"], item["version"], item["id"])):
+    for package in sorted(_selected_packages(metadata, root_packages), key=lambda item: (item["name"], item["version"], item["id"])):
         if package.get("source") is None:
             continue
         directory = Path(package["manifest_path"]).parent

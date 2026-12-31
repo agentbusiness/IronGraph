@@ -9,9 +9,12 @@ clients for Rust. IronGraph is open-source software released under the Apache Li
 
 ## Install
 
-You need Rust 1.94 or later, a native linker, and an official release. Native release targets
-are macOS 15+ ARM64 and Linux with glibc 2.28+ on ARM64 or AMD64. These are package build
-baselines; check your release's qualification results before deploying. Once the matching SDK
+You need Rust 1.99.1 or later, a native linker, and an official release. Native release targets
+are macOS 15+ ARM64, Linux with glibc 2.28+ on ARM64 or AMD64, iOS 18+ ARM64
+(device and Apple Silicon simulator), and Android 12+ ARM64. Phone targets provide the
+native library for this Rust SDK; Python, Node.js, and standalone packages target desktop hosts.
+These are package build baselines; check your release's qualification results before deploying.
+Cross-built phone libraries do not imply device runtime qualification. Once the matching SDK
 and native artifacts are available from the official distribution channel:
 
 ```sh
@@ -21,6 +24,14 @@ cargo add irongraph-sdk
 The SDK automatically downloads a version-specific native archive and verifies its checksum.
 Allow network access during the first build. Your application compiles the Rust interface and
 links the precompiled database; the database implementation is supplied only as a binary.
+
+For iOS, install Xcode with iOS platform support and select either `aarch64-apple-ios`
+or `aarch64-apple-ios-sim`. Set `IPHONEOS_DEPLOYMENT_TARGET=18.0` or later when
+building your application. For Android, install NDK `29.0.14206865`, select
+`aarch64-linux-android`, and configure your linker for API level 31 or later.
+Install the matching Rust target with `rustup target add <target>` before building.
+Each release supplies a target-specific static library, third-party notices, and a
+`native-manifest.json` containing the library's download URL and SHA-256 checksum.
 
 For disconnected builds, obtain the official native archive for your exact SDK version and
 target while online. Verify it against the release checksums, then copy it into an absolute

@@ -1716,7 +1716,7 @@ impl Binder<'_> {
                     .static_sources
                     .get(variable)
                     .copied()
-                    .map_or(StaticSourceShape::Unknown, |shape| shape),
+                    .unwrap_or(StaticSourceShape::Unknown),
                 None => StaticSourceShape::Unknown,
             },
             Expression::List(_) => StaticSourceShape::List,
@@ -3114,7 +3114,7 @@ fn conservative_static_expression_kind(
         Expression::Variable(variable) => Ok(scope
             .get(variable)
             .copied()
-            .map_or(StaticExpressionKind::Unknown, |kind| kind)),
+            .unwrap_or(StaticExpressionKind::Unknown)),
         Expression::Property(value, _) => {
             let _ = conservative_static_expression_kind(value, scope)?;
             Ok(StaticExpressionKind::Unknown)

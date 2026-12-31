@@ -1,7 +1,7 @@
 ARG MANYLINUX_IMAGE=quay.io/pypa/manylinux_2_28_aarch64:latest
 FROM ${MANYLINUX_IMAGE}
 ARG TARGETARCH
-ARG RUST_VERSION=1.94.1
+ARG RUST_VERSION=stable
 ARG NODE_VERSION=22.21.1
 ENV PATH=/root/.cargo/bin:/opt/python/cp312-cp312/bin:/opt/node/bin:$PATH
 RUN dnf install -y perl-core pkgconfig openssl-devel clang git curl xz procps-ng \

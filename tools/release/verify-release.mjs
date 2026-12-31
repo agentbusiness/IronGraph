@@ -9,6 +9,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const mode = process.argv[2];
 const version = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 const targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+const nativeTargets = [...targets, "aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-linux-android"];
 const suffixes = ["darwin-arm64", "linux-arm64-gnu", "linux-x64-gnu"];
 
 function fail(message) {
@@ -76,8 +77,9 @@ function archives() {
   const names = verifyChecksums(publication, state);
   const required = [
     `irongraph-${version}.tgz`, `irongraph-node-${version}.tgz`, `irongraph-client-${version}.tgz`,
-    `irongraph-sdk-${version}.crate`, "native-manifest.json", "qualification.json", "SHA256SUMS",
-    ...targets.flatMap((target) => [`libirongraph_ffi-${target}.a`, `irongraph-${version}-${target}.tar.gz`]),
+    `irongraph-sdk-${version}.crate`, "native-manifest.json",
+    ...nativeTargets.flatMap((target) => [`libirongraph_ffi-${target}.a`, `THIRD_PARTY_NOTICES-${target}.txt`]),
+    ...targets.map((target) => `irongraph-${version}-${target}.tar.gz`),
     ...suffixes.flatMap((suffix) => [`irongraph-cli-${suffix}-${version}.tgz`, `irongraph-node-${suffix}-${version}.tgz`]),
   ];
   for (const name of required) if (!names.includes(name)) fail(`Missing release artifact: ${name}`);
@@ -91,7 +93,10 @@ function rustSdk() {
   const { publication, state } = releaseStage();
   verifyChecksums(publication, state);
   const manifest = json(join(publication, "native-manifest.json"));
-  if (manifest.version !== version || Object.keys(manifest.targets).sort().join() !== targets.sort().join()) fail("Rust SDK native manifest target mismatch");
+  if (manifest.version !== version || Object.keys(manifest.targets).sort().join() !== [...nativeTargets].sort().join()) fail("Rust SDK native manifest target mismatch");
+  for (const target of nativeTargets) {
+    if (manifest.targets[target].sha256 !== digest(join(publication, `libirongraph_ffi-${target}.a`))) fail(`${target}: manifest checksum mismatch`);
+  }
   const listing = run("tar", ["-tzf", join(publication, `irongraph-sdk-${version}.crate`)]);
   if (!listing.includes("native-manifest.json") || !listing.includes("src/lib.rs")) fail("Rust SDK archive inventory is incomplete");
   console.log("Rust SDK package verification passed");
@@ -101,14 +106,16 @@ function pythonPackage() {
   const { publication, state } = releaseStage();
   const names = verifyChecksums(publication, state);
   if (names.filter((name) => name.endsWith(".whl")).length !== 3) fail("Python wheel matrix is incomplete");
-  const qualification = json(join(publication, "qualification.json"));
-  for (const target of targets) if (qualification.targets?.[target]?.embedding_search !== true) fail(`${target}: Python embedding smoke qualification missing`);
+  for (const target of targets) {
+    const qualification = json(join(dirname(publication), "artifacts", target, "qualification.json"));
+    if (qualification.embedding_search !== true) fail(`${target}: Python embedding smoke qualification missing`);
+  }
   console.log("Python package verification passed");
 }
 
 function driver() {
-  const plan = run("./release.sh", ["--dry-run"]);
-  if (!plan.includes(`v${version}`) || !plan.includes("macOS ARM64") || !plan.includes("Linux ARM64/AMD64")) fail("Release plan does not cover the supported matrix");
+  const plan = run("./release.sh", ["--dry-run", "--bump", "patch"]);
+  if (!plan.includes(`${version} -> v`) || !plan.includes("macOS ARM64") || !plan.includes("Linux ARM64/AMD64") || !plan.includes("iOS 18+") || !plan.includes("Android 12+")) fail("Release plan does not cover the supported matrix");
   const source = readFileSync(join(root, "tools/release/release.py"), "utf8");
   if (!source.includes("parser.set_defaults(build_only=True)") || !source.includes('mode.add_argument("--publish"')) fail("Release driver does not default to build-only");
   console.log("release driver verification passed");

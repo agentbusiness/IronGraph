@@ -2,12 +2,12 @@
 name = "irongraph-gpu"
 version = "0.1.15"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.99.1"
 publish = false
 
 [features]
 default = ["accelerator"]
-accelerator = ["dep:candle-core", "dep:candle-metal-kernels", "dep:objc2-metal", "dep:block2", "irongraph-graph/accelerator"]
+accelerator = ["dep:candle-core", "dep:candle-metal-kernels", "dep:objc2-metal", "dep:block2", "dep:parking_lot", "irongraph-graph/accelerator"]
 metal = ["accelerator"]
 cuda = ["accelerator", "candle-core/cuda"]
 legacy-graph = ["accelerator"]
@@ -22,7 +22,7 @@ chrono-tz = { version = "0.10.4", features = ["serde"] }
 half = { version = "2.7.1", features = ["serde"] }
 ordered-float = { version = "5.5.1", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-parking_lot = "0.12.5"
+parking_lot = { version = "0.12.5", optional = true }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1.29.0", features = ["serde", "v4", "v7"] }
 

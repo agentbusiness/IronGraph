@@ -466,15 +466,22 @@ fn guarded_response(operation: impl FnOnce() -> Result<Vec<u8>>) -> (i32, Vec<u8
     }
 }
 
+// guarded_response translates operation panics into INTERNAL_PANIC. If even
+// constructing that envelope or transferring ownership panics, the ABI has
+// no safe fallback value. Abort without dropping a possibly panicking payload.
+fn ffi_boundary<T>(operation: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|_| std::process::abort())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn irongraph_abi_version() -> u32 {
-    ABI_VERSION
+    ffi_boundary(|| ABI_VERSION)
 }
 
 /// NUL-terminated package version in static storage. Never free or modify this pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn irongraph_package_version_v1() -> *const std::ffi::c_char {
-    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+    ffi_boundary(|| concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast())
 }
 
 /// Execute one JSON request. Status 0 means success, 1 a structured error, and 2 invalid pointers.
@@ -489,22 +496,24 @@ pub unsafe extern "C" fn irongraph_call_v1(
     len: usize,
     out: *mut Buffer,
 ) -> i32 {
-    if out.is_null() || (request.is_null() && len != 0) || len > isize::MAX as usize {
-        return 2;
-    }
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(request, len) }
-    };
-    let (status, bytes) = response(bytes);
-    let boxed = bytes.into_boxed_slice();
-    let len = boxed.len();
-    let data = Box::into_raw(boxed).cast::<u8>();
-    unsafe {
-        out.write(Buffer { data, len });
-    }
-    status
+    ffi_boundary(|| {
+        if out.is_null() || (request.is_null() && len != 0) || len > isize::MAX as usize {
+            return 2;
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(request, len) }
+        };
+        let (status, bytes) = response(bytes);
+        let boxed = bytes.into_boxed_slice();
+        let len = boxed.len();
+        let data = Box::into_raw(boxed).cast::<u8>();
+        unsafe {
+            out.write(Buffer { data, len });
+        }
+        status
+    })
 }
 
 /// Release a response allocated by this library. A null pointer is accepted.
@@ -514,14 +523,16 @@ pub unsafe extern "C" fn irongraph_call_v1(
 /// It must be freed exactly once and never read after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn irongraph_buffer_free_v1(buffer: Buffer) {
-    if !buffer.data.is_null() {
-        unsafe {
-            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                buffer.data,
-                buffer.len,
-            )));
+    ffi_boundary(|| {
+        if !buffer.data.is_null() {
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    buffer.data,
+                    buffer.len,
+                )));
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

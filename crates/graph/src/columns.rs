@@ -527,7 +527,7 @@ impl<T: Clone> PackedLists<T> {
             ));
         }
         let mut live_values = 0_usize;
-        for pair in offsets.as_slice().chunks_exact(2) {
+        for pair in offsets.as_slice().as_chunks::<2>().0 {
             if pair[0] > pair[1] || pair[1] as usize > values.len() {
                 return Err(Error::new(
                     ErrorCode::CorruptStorage,

@@ -38,11 +38,19 @@ TARGETS = {
     "aarch64-unknown-linux-gnu": "linux-arm64-gnu",
     "x86_64-unknown-linux-gnu": "linux-x64-gnu",
 }
+MOBILE_TARGETS = ("aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-linux-android")
+NATIVE_TARGETS = (*TARGETS, *MOBILE_TARGETS)
+NDK_VERSION = "29.0.14206865"
+IOS_MINIMUM = "18.0"
+ANDROID_API = "31"
+C_API = {"irongraph_abi_version", "irongraph_package_version_v1",
+         "irongraph_call_v1", "irongraph_buffer_free_v1"}
 SECRETS = ("NPM_TOKEN", "MATURIN_PYPI_TOKEN", "CARGO_REGISTRY_TOKEN", "GITHUB_TOKEN")
 CONFIG_KEYS = set(SECRETS) | {
     "IRONGRAPH_BINARY_REPO", "IRONGRAPH_RELEASE_REVIEWED",
     "IRONGRAPH_MANYLINUX_ARM64", "IRONGRAPH_MANYLINUX_AMD64",
     "MACOSX_DEPLOYMENT_TARGET",
+    "ANDROID_HOME", "ANDROID_NDK_HOME",
     "IRONGRAPH_PRIVATE_AUDIT_PATTERN",
 }
 VERSION_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
@@ -117,15 +125,31 @@ def clean_env(extra=None):
            if not any(word in k.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL"))
            and k not in {"NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV", "NPM_CONFIG_USERCONFIG",
                          "CARGO_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN",
-                         "IRONGRAPH_NATIVE_DIR", "NAPI_RS_NATIVE_LIBRARY_PATH", "DOCS_RS"}}
+                         "IRONGRAPH_NATIVE_DIR", "NAPI_RS_NATIVE_LIBRARY_PATH", "DOCS_RS", "SDKROOT"}}
     env.update(extra or {})
     return env
 
 
+def rust_environment(source, env=None):
+    execution_env = clean_env(env)
+    toolchain_file = Path(source) / "rust-toolchain.toml"
+    if not toolchain_file.is_file():
+        toolchain_file = ROOT / "rust-toolchain.toml"
+    channel = execution_env.get("RUSTUP_TOOLCHAIN") or tomllib.loads(toolchain_file.read_text())["toolchain"]["channel"]
+    # Homebrew cargo/rustc bypass rustup's directory overrides. Pin child tools
+    # too, including Cargo invoked by npm and rustc invoked by Cargo/notices.
+    compiler = Path(subprocess.check_output(["rustup", "which", "--toolchain", channel, "rustc"],
+                                           env=clean_env(), text=True).strip())
+    execution_env.update({"PATH": str(compiler.parent) + os.pathsep + execution_env.get("PATH", os.defpath),
+                          "RUSTC": str(compiler), "RUSTUP_TOOLCHAIN": channel})
+    return execution_env
+
+
 def run(argv, cwd=ROOT, env=None, capture=False, noninteractive=False):
     command = [str(a) for a in argv]
+    execution_env = rust_environment(cwd, env)
     print("Running " + " ".join(command[:5]), flush=True)
-    result = subprocess.run(command, cwd=cwd, env=clean_env(env), text=True,
+    result = subprocess.run(command, cwd=cwd, env=execution_env, text=True,
                             stdin=subprocess.DEVNULL if noninteractive else None,
                             stdout=subprocess.PIPE if capture else None,
                             stderr=subprocess.PIPE if capture else None)
@@ -333,14 +357,17 @@ def tool_environment(source, target):
              f"--remap-path-prefix={Path.home()}=/build-home", "-C", "debuginfo=0"]
     # Encoded flags override .cargo/config.toml. Preserve procedural-macro symbol tables
     # on macOS even in the isolated release build.
-    if target == "aarch64-apple-darwin":
+    if "-apple-" in target:
         flags.extend(["-C", "strip=none"])
     env = {"CARGO_TARGET_DIR": str(source.parent / "build" / target),
            "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags),
            "RUSTFLAGS": "", "PYO3_PYTHON": sys.executable,
            "CARGO_BUILD_JOBS": "2", "CARGO_INCREMENTAL": "0"}
-    if target == "aarch64-apple-darwin":
+    if "-apple-" in target:
         env["CARGO_PROFILE_RELEASE_STRIP"] = "none"
+        # Mach-O common symbols survive ld -r's export list. Emit tentative
+        # C definitions as ordinary BSS so the linker can make them local.
+        env["CFLAGS_" + target.replace("-", "_")] = "-fno-common"
     return env
 
 
@@ -358,6 +385,224 @@ def llvm_objcopy(source):
     raise ReleaseError("llvm-objcopy is missing; install rustup component llvm-tools-preview for the selected toolchain.")
 
 
+def android_sdk(config):
+    return Path(config.get("ANDROID_HOME") or os.environ.get("ANDROID_HOME")
+                or Path.home() / "Library/Android/sdk").expanduser().resolve()
+
+
+def android_tools(config):
+    ndk = Path(config.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_HOME")
+               or android_sdk(config) / "ndk" / NDK_VERSION).expanduser().resolve()
+    properties = ndk / "source.properties"
+    if not properties.is_file() or not re.search(
+            rf"^Pkg\.Revision\s*=\s*{re.escape(NDK_VERSION)}\s*$", properties.read_text(), re.M):
+        raise ReleaseError(f"Install Android NDK {NDK_VERSION} with ./release.sh prepare-mobile.")
+    tools = ndk / "toolchains/llvm/prebuilt/darwin-x86_64/bin"
+    for name in ("aarch64-linux-android31-clang", "aarch64-linux-android31-clang++",
+                 "llvm-ar", "llvm-nm", "llvm-objcopy", "ld.lld"):
+        if not (tools / name).is_file():
+            raise ReleaseError(f"Incomplete Android NDK {NDK_VERSION}: missing {name}.")
+    return ndk, tools
+
+
+def apple_platform(source, target):
+    sdk = "macosx" if target == "aarch64-apple-darwin" else (
+        "iphonesimulator" if target.endswith("-sim") else "iphoneos")
+    try:
+        root = run(["xcrun", "--sdk", sdk, "--show-sdk-path"], source, capture=True).strip()
+        version = run(["xcrun", "--sdk", sdk, "--show-sdk-version"], source, capture=True).strip()
+    except ReleaseError:
+        raise ReleaseError(f"Missing {sdk} SDK. Install full Xcode with iOS platform support, select it "
+                           "with xcode-select, then run ./release.sh prepare-mobile.") from None
+    minimum = "15.0" if sdk == "macosx" else IOS_MINIMUM
+    if tuple(map(int, version.split("."))) < tuple(map(int, minimum.split("."))):
+        raise ReleaseError(f"{sdk} SDK must be at least {minimum}; found {version}.")
+    platform_name = {"macosx": "macos", "iphoneos": "ios", "iphonesimulator": "ios-simulator"}[sdk]
+    return root, version, minimum, platform_name
+
+
+def prepare_mobile(source, config):
+    if host_target() != "aarch64-apple-darwin":
+        raise ReleaseError("Prepare mobile libraries on macOS ARM64.")
+    # SDKs require full Xcode; Command Line Tools cannot supply them.
+    try:
+        for target in MOBILE_TARGETS[:2]:
+            apple_platform(source, target)
+    except ReleaseError:
+        try:
+            run(["xcodebuild", "-version"], source, capture=True)
+        except ReleaseError:
+            raise ReleaseError("Install full Xcode with iOS platform support and select its Developer directory "
+                               "with xcode-select before running ./release.sh prepare-mobile.") from None
+        run(["xcodebuild", "-downloadPlatform", "iOS"], source)
+        for target in MOBILE_TARGETS[:2]:
+            apple_platform(source, target)
+    try:
+        android_tools(config)
+    except ReleaseError:
+        sdk = android_sdk(config)
+        manager = shutil.which("sdkmanager")
+        if not manager:
+            candidate = sdk / "cmdline-tools/latest/bin/sdkmanager"
+            if candidate.is_file():
+                manager = candidate
+        if not manager:
+            raise ReleaseError("Install NDK 29.0.14206865 under ANDROID_HOME/ndk, set ANDROID_NDK_HOME, "
+                               "or install Android SDK command-line tools so sdkmanager can fetch it.")
+        run([manager, f"--sdk_root={sdk}", "--install", "ndk;" + NDK_VERSION], source)
+        android_tools(config)
+    run(["rustup", "target", "add", *MOBILE_TARGETS], source)
+    run(["rustup", "component", "add", "llvm-tools-preview", "rust-docs"], source)
+
+
+def mobile_environment(source, target, config):
+    if host_target() != "aarch64-apple-darwin":
+        raise ReleaseError("Cross-build mobile libraries on macOS ARM64.")
+    env = tool_environment(source, target)
+    if target in MOBILE_TARGETS[:2]:
+        root, _, _, _ = apple_platform(source, target)
+        # Cargo also compiles macOS build dependencies. A global SDKROOT
+        # makes their C compiler use iOS headers. Rust and cc select the SDK
+        # from the target triple, and only the target CMake file needs a path.
+        env.update({"IRONGRAPH_IOS_SDKROOT": root, "IPHONEOS_DEPLOYMENT_TARGET": IOS_MINIMUM,
+                    "CMAKE_TOOLCHAIN_FILE_" + target.replace("-", "_"): str(
+                        Path(env["CARGO_TARGET_DIR"]) / "toolchains/ios.cmake")})
+    elif target == "aarch64-linux-android":
+        ndk, tools = android_tools(config)
+        compiler = str(tools / f"aarch64-linux-android{ANDROID_API}-clang")
+        env.update({"ANDROID_HOME": str(android_sdk(config)), "ANDROID_NDK_HOME": str(ndk),
+                    "CC_aarch64_linux_android": compiler,
+                    "CXX_aarch64_linux_android": str(tools / f"aarch64-linux-android{ANDROID_API}-clang++"),
+                    "AR_aarch64_linux_android": str(tools / "llvm-ar"),
+                    "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": compiler,
+                    "CMAKE_TOOLCHAIN_FILE_aarch64_linux_android": str(
+                        Path(env["CARGO_TARGET_DIR"]) / "toolchains/android.toolchain.cmake"),
+                    "ANDROID_PLATFORM": "android-" + ANDROID_API})
+    else:
+        raise ReleaseError(f"Not a mobile target: {target}")
+    return env
+
+
+def verify_native_exports(source, archive, target, config=None):
+    if "-apple-" in target:
+        command = ["xcrun", "nm", "-g", "-U", "-j", archive]
+        prefix = "_"
+    else:
+        nm = (android_tools(config or {})[1] / "llvm-nm" if target in MOBILE_TARGETS
+              else llvm_objcopy(source).with_name("llvm-nm"))
+        command = [nm, "--extern-only", "--defined-only", "--just-symbol-name", archive]
+        prefix = ""
+    output = run(command, source, capture=True)
+    symbols = [line.strip() for line in output.splitlines() if line.strip() and not line.endswith(":")]
+    expected = {prefix + symbol for symbol in C_API}
+    if set(symbols) != expected or len(symbols) != len(expected):
+        raise ReleaseError(f"{target}: native exports differ from irongraph.h: "
+                           f"missing={sorted(expected - set(symbols))}, extra={sorted(set(symbols) - expected)[:20]}.")
+
+
+def seal_native_archive(source, original, archive, target, config=None):
+    """Resolve archive-internal references before localizing the private runtime."""
+    config = config or {}
+    with tempfile.TemporaryDirectory(prefix="irongraph-symbols-") as temporary:
+        work = Path(temporary)
+        combined, private = work / "combined.o", work / "irongraph.o"
+        if "-apple-" in target:
+            _, sdk_version, minimum, platform_name = apple_platform(source, target)
+            exports = work / "exports"
+            exports.write_text("".join("_" + name + "\n" for name in sorted(C_API)))
+            run(["xcrun", "ld", "-r", "-arch", "arm64", "-platform_version", platform_name,
+                 minimum, sdk_version, "-all_load", original, "-exported_symbols_list", exports,
+                 "-o", combined], source)
+            objcopy = llvm_objcopy(source)
+            ar = objcopy.with_name("llvm-ar")
+        else:
+            if target == "aarch64-linux-android":
+                tools = android_tools(config)[1]
+                linker, objcopy, ar = tools / "ld.lld", tools / "llvm-objcopy", tools / "llvm-ar"
+            else:
+                linker, objcopy = "ld", llvm_objcopy(source)
+                ar = objcopy.with_name("llvm-ar")
+            run([linker, "-r", "--whole-archive", original, "--no-whole-archive", "-o", combined], source)
+        run([objcopy, "--strip-debug", "--remove-section=__LLVM,__bitcode", "--remove-section=__LLVM,__cmdline",
+             "--remove-section=.llvmbc", "--remove-section=.llvmcmd",
+             *([] if "-apple-" in target else ["--keep-global-symbol=" + name for name in sorted(C_API)]),
+             combined, private], source)
+        sealed = work / "sealed.a"
+        run([ar, "rcsD", sealed, private], source)
+        verify_native_exports(source, sealed, target, config)
+        shutil.copy2(sealed, archive)
+
+
+def build_mobile(source, output, target, config=None):
+    config = config or {}
+    if target not in MOBILE_TARGETS:
+        raise ReleaseError(f"Not a mobile target: {target}")
+    env = mobile_environment(source, target, config)
+    output.mkdir(parents=True, exist_ok=True)
+    if target.endswith("android"):
+        # CMake does not import ANDROID_ABI/ANDROID_PLATFORM from the shell.
+        toolchain = Path(env["CMAKE_TOOLCHAIN_FILE_aarch64_linux_android"])
+        toolchain.parent.mkdir(parents=True, exist_ok=True)
+        toolchain.write_text('set(ANDROID_ABI arm64-v8a CACHE STRING "" FORCE)\n'
+                             f'set(ANDROID_PLATFORM android-{ANDROID_API} CACHE STRING "" FORCE)\n'
+                             'include("$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")\n')
+    else:
+        toolchain = Path(env["CMAKE_TOOLCHAIN_FILE_" + target.replace("-", "_")])
+        toolchain.parent.mkdir(parents=True, exist_ok=True)
+        toolchain.write_text('set(CMAKE_SYSTEM_NAME iOS)\n'
+                             'set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "" FORCE)\n'
+                             'set(CMAKE_OSX_SYSROOT "$ENV{IRONGRAPH_IOS_SDKROOT}" CACHE PATH "" FORCE)\n'
+                             f'set(CMAKE_OSX_DEPLOYMENT_TARGET {IOS_MINIMUM} CACHE STRING "" FORCE)\n')
+    run(["rustup", "target", "add", target], source)
+    run(["rustup", "component", "add", "rust-docs", "llvm-tools-preview"], source)
+    run(["cargo", "build", "--release", "--locked", "--target", target, "-p", "irongraph-ffi"], source, env)
+    archive = output / f"libirongraph_ffi-{target}.a"
+    seal_native_archive(source, Path(env["CARGO_TARGET_DIR"]) / target / "release/libirongraph_ffi.a",
+                        archive, target, config)
+    finish_mobile_build(source, output, target, env)
+
+
+def finish_mobile_build(source, output, target, env):
+    archive = output / f"libirongraph_ffi-{target}.a"
+    verify_mobile_link(source, archive, target, env)
+    notices, inventory = license_notices(source, env, target)
+    (output / "THIRD_PARTY_NOTICES.txt").write_text(notices)
+    write_json(output / "licenses-private.json", inventory)
+    # Cross builds attest static checks, never claim device execution.
+    write_json(output / "mobile-build.json", {
+        "target": target, "version": current_version(source), "exports": sorted(C_API),
+        "deployment_target": IOS_MINIMUM if "-apple-" in target else ANDROID_API,
+        "ndk_version": NDK_VERSION if target.endswith("android") else None,
+        "runtime_tests": False,
+        "artifacts": {name: sha256(output / name) for name in (archive.name, "THIRD_PARTY_NOTICES.txt")},
+    })
+
+
+def verify_mobile_link(source, archive, target, env):
+    # Force a final link against the SDK's real system-library directives. A
+    # static archive can pass nm even when a native dependency is unresolved.
+    native = Path(env["CARGO_TARGET_DIR"]) / "sdk-link"
+    native.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(archive, native / "libirongraph_ffi.a")
+    run(["cargo", "test", "--locked", "--no-run", "--test", "embedded", "--target", target],
+        source / "bindings/rust", {**env, "IRONGRAPH_NATIVE_DIR": str(native)})
+
+
+def verify_mobile(output, target, version):
+    report = read_json(output / "mobile-build.json")
+    expected = {f"libirongraph_ffi-{target}.a", "THIRD_PARTY_NOTICES.txt"}
+    if (report.get("target") != target or report.get("version") != version
+            or report.get("exports") != sorted(C_API) or report.get("runtime_tests") is not False
+            or report.get("deployment_target") != (IOS_MINIMUM if "-apple-" in target else ANDROID_API)
+            or report.get("ndk_version") != (NDK_VERSION if target.endswith("android") else None)
+            or set(report.get("artifacts", {})) != expected):
+        raise ReleaseError(f"{target}: incomplete mobile library build report.")
+    for name, digest in report["artifacts"].items():
+        path = output / name
+        if path.is_symlink() or not path.is_file() or sha256(path) != digest:
+            raise ReleaseError(f"{target}: mobile artifact changed: {name}.")
+
+
 def venv_python(directory):
     python = directory / "bin/python"
     if not python.exists():
@@ -365,12 +610,14 @@ def venv_python(directory):
     return python
 
 
-def license_notices(source, env):
-    from notices import NoticesError, collect
+def license_notices(source, env, target=None):
+    from notices import NoticesError, ROOT_PACKAGES, collect
+    env = rust_environment(source, env)
     metadata = json.loads(run(["cargo", "metadata", "--format-version", "1", "--locked",
-                               "--filter-platform", host_target()], source, env, True))
+                               "--filter-platform", target or host_target()], source, env, True))
     try:
-        return collect(metadata, source.parent / "license-cache", clean_env(env))
+        roots = {"irongraph-ffi"} if target in MOBILE_TARGETS else ROOT_PACKAGES
+        return collect(metadata, source.parent / "license-cache", env, root_packages=roots)
     except NoticesError as error:
         raise ReleaseError(str(error)) from None
 
@@ -552,10 +799,7 @@ def build_target(source, output, target, qualify=True, config=None):
     (output / "THIRD_PARTY_NOTICES.txt").write_text(notices)
     native_dir = Path(env["CARGO_TARGET_DIR"]) / target / "release"
     archive = output / f"libirongraph_ffi-{target}.a"
-    objcopy = llvm_objcopy(source)
-    # Static archives otherwise retain dependency LLVM bitcode in addition to machine code.
-    run([objcopy, "--strip-debug", "--remove-section=__LLVM,__bitcode", "--remove-section=__LLVM,__cmdline",
-         "--remove-section=.llvmbc", "--remove-section=.llvmcmd", native_dir / "libirongraph_ffi.a", archive], source)
+    seal_native_archive(source, native_dir / "libirongraph_ffi.a", archive, target, config)
     # NAPI's build step is intentional, while publish/install lifecycle hooks remain disabled.
     run(["npx", "--no-install", "napi", "build", "--platform", "--release", "--target", target,
          "--dts", "generated.d.ts"], source / "bindings/node", env)
@@ -929,24 +1173,35 @@ def package_all(stage, config):
     version = current_version(source)
     packaging_only = config.get("packaging_only", False)
     verify_qualification(output, version, packaging_only)
+    for target in MOBILE_TARGETS:
+        verify_mobile(output / target, target, version)
     # Cargo can select any native target, so its legal bundle covers the entire matrix.
     notices = "\n".join(f"IronGraph native distribution: {target}\n\n" +
                         (output / target / "THIRD_PARTY_NOTICES.txt").read_text()
-                        for target in TARGETS)
+                        for target in NATIVE_TARGETS)
     package_legal(source, notices)
     publication = stage / "publish"
     publication.mkdir(exist_ok=True)
     expected_files = {"README.md", "LICENSE.txt"}
     manifest = {"version": version, "targets": {}}
-    for target, suffix in TARGETS.items():
+    for target in NATIVE_TARGETS:
         directory = output / target
         archive = directory / f"libirongraph_ffi-{target}.a"
+        verify_native_exports(source, archive, target, config)
         manifest["targets"][target] = {
             "url": f"https://github.com/{config['IRONGRAPH_BINARY_REPO']}/releases/download/v{version}/{archive.name}",
             "sha256": sha256(archive),
         }
         shutil.copy2(archive, publication / archive.name)
         expected_files.add(archive.name)
+        notice_name = f"THIRD_PARTY_NOTICES-{target}.txt"
+        shutil.copy2(directory / "THIRD_PARTY_NOTICES.txt", publication / notice_name)
+        expected_files.add(notice_name)
+        if target in MOBILE_TARGETS:
+            if list(directory.glob("*.tgz")) or list(directory.glob("*.whl")) or (directory / "wheels").exists():
+                raise ReleaseError(f"{target}: mobile output must contain only library artifacts and reports.")
+            continue
+        suffix = TARGETS[target]
         expected_npm = {f"irongraph-node-{version}.tgz", f"irongraph-node-{suffix}-{version}.tgz",
                         f"irongraph-{version}.tgz", f"irongraph-cli-{suffix}-{version}.tgz"}
         if {path.name for path in directory.glob("*.tgz")} != expected_npm:
@@ -977,6 +1232,8 @@ def package_all(stage, config):
     expected_files.add(javascript_package.name)
     sdk = source / "bindings/rust"
     write_json(sdk / "native-manifest.json", manifest)
+    write_json(publication / "native-manifest.json", manifest)
+    expected_files.add("native-manifest.json")
     env = {"IRONGRAPH_NATIVE_DIR": str(stage / "qualified-native/aarch64-apple-darwin"),
            "CARGO_TARGET_DIR": str(stage / "sdk-package"),
            "RUSTUP_TOOLCHAIN": tomllib.loads((source / "rust-toolchain.toml").read_text())["toolchain"]["channel"]}
@@ -1404,11 +1661,13 @@ def publish(stage, config, state):
         raise ReleaseError("Could not create binary release.")
     # Registry packages are published to their registries, not duplicated on GitHub.
     # The SDK downloads one matching native library at build time.
-    github_assets = {f"libirongraph_ffi-{target}.a" for target in TARGETS}
+    github_assets = {f"libirongraph_ffi-{target}.a" for target in NATIVE_TARGETS}
+    github_assets.update(f"THIRD_PARTY_NOTICES-{target}.txt" for target in NATIVE_TARGETS)
+    github_assets.add("native-manifest.json")
     if not github_assets.issubset(state["checksums"]):
         raise ReleaseError("Missing required GitHub binary assets.")
     if {asset["name"] for asset in release.get("assets", [])} - github_assets:
-        raise ReleaseError("GitHub release contains assets outside the three required native libraries.")
+        raise ReleaseError("GitHub release contains assets outside the native libraries, notices, and manifest.")
     for name in sorted(github_assets):
         upload_asset(config, release, publication / name)
     uploaded = github(config, base + f"/releases/{release['id']}") or {}
@@ -1461,6 +1720,8 @@ def prerequisites(config, upload):
         if not shutil.which(command):
             raise ReleaseError(f"Install required local tool: {command}")
     run(["xcrun", "--find", "clang"], capture=True)
+    for target in MOBILE_TARGETS:
+        mobile_environment(ROOT, target, config)
     run(["docker", "info", "--format", "{{.OSType}}"], capture=True)
     if upload:
         missing = [key for key in SECRETS if not config.get(key)]
@@ -1554,6 +1815,13 @@ def build_matrix(stage, config):
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         for future in concurrent.futures.as_completed([pool.submit(build_one, target) for target in TARGETS]):
             future.result()
+    # Mobile builds only consume Rust sources. Keep them sequential to bound release-host memory.
+    for target in MOBILE_TARGETS:
+        directory = output / target
+        if (directory / "mobile-build.json").exists():
+            verify_mobile(directory, target, current_version(source))
+        else:
+            build_mobile(source, directory, target, config)
     for completed_cache in (cache, stage / "linux-arm64/license-cache", stage / "linux-amd64/license-cache"):
         if completed_cache.exists():
             shutil.copytree(completed_cache, shared_cache, dirs_exist_ok=True)
@@ -1570,7 +1838,8 @@ def release(args, config):
     if args.dry_run:
         print(f"Plan: {current_version()} -> v{version}; local macOS ARM64 + Docker Linux ARM64/AMD64; "
               "wheels -> PyPI; embedded/React/standalone launcher and native executables -> npm; "
-              "wrapper -> crates.io; only the three native SDK libraries -> GitHub release.\n"
+              "iOS 18+ ARM64 device/simulator and Android 12+ ARM64 libraries cross-build on macOS; "
+              "wrapper -> crates.io; six native SDK libraries, target notices and native-manifest.json -> GitHub release.\n"
               "No files changed, builds started, credentials inspected remotely, or uploads performed.")
         return
     if args.check_auth:
@@ -1648,7 +1917,7 @@ def main():
                "  ./release.sh --publish --bump patch           Build, verify and publish the next version\n\n"
                "Credentials: ignored .env.publish (mode 600), with the primary checkout used for managed worktrees.\n"
                "GITHUB_TOKEN, NPM_TOKEN, MATURIN_PYPI_TOKEN and CARGO_REGISTRY_TOKEN never enter builds.")
-    parser.add_argument("command", nargs="?", choices=("release", "build-target", "verify-target", "verify-local", "build-standalone", "verify-standalone"), default="release")
+    parser.add_argument("command", nargs="?", choices=("release", "build-target", "verify-target", "verify-local", "build-standalone", "verify-standalone", "prepare-mobile", "build-mobile"), default="release")
     version = parser.add_mutually_exclusive_group()
     version.add_argument("--bump", choices=("patch", "minor", "major"))
     version.add_argument("--resume", metavar="vMAJOR.MINOR.PATCH")
@@ -1662,11 +1931,19 @@ def main():
     parser.set_defaults(build_only=True)
     parser.add_argument("--source", type=Path, default=ROOT)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--target", choices=tuple(TARGETS))
+    parser.add_argument("--target", choices=NATIVE_TARGETS)
     args = parser.parse_args()
-    if args.command in {"build-target", "verify-target", "build-standalone", "verify-standalone"}:
+    if args.command == "prepare-mobile":
+        prepare_mobile(args.source.resolve(), load_config(release_config_path()))
+    elif args.command == "build-mobile":
+        if not args.output or args.target not in MOBILE_TARGETS:
+            parser.error("build-mobile needs --output and a mobile --target")
+        build_mobile(args.source.resolve(), args.output.resolve(), args.target, load_config(release_config_path()))
+    elif args.command in {"build-target", "verify-target", "build-standalone", "verify-standalone"}:
         if not args.output or not args.target:
             parser.error(f"{args.command} needs --output and --target")
+        if args.target not in TARGETS:
+            parser.error(f"{args.command} needs a desktop target; use build-mobile for phone libraries")
         operation = {"build-target": build_target, "verify-target": qualify_target,
                      "build-standalone": build_standalone, "verify-standalone": verify_standalone}[args.command]
         if args.command == "verify-standalone":

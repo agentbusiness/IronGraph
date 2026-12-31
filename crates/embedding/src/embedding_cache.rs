@@ -187,10 +187,8 @@ impl EmbeddingCache {
     /// never another text's vector.
     pub(super) fn get(&self, key: &[u8; KEY_BYTES]) -> Option<Vec<f32>> {
         let decode = |bytes: &[u8]| -> Vec<f32> {
-            bytes
-                .chunks_exact(4)
-                .map(|value| f32::from_le_bytes([value[0], value[1], value[2], value[3]]))
-                .collect()
+            let (values, _) = bytes.as_chunks::<4>();
+            values.iter().copied().map(f32::from_le_bytes).collect()
         };
         if let (Some(mapped), Some(offset)) = (self.mapped.as_ref(), self.offsets.get(key)) {
             let end = offset + self.width * 4;

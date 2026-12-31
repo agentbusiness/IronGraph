@@ -191,7 +191,7 @@ impl Column {
     fn insert(&self, sample: TemporalSample) -> Result<()> {
         let row = self
             .next_row
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |row| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |row| {
                 row.checked_add(1)
             })
             .map_err(|_| {

@@ -147,8 +147,9 @@ to select a particular text property, or supply your own vectors.
 | [Browser / React](bindings/javascript/README.md) | `@irongraph/client`, with `/react` exports | Remote Query API |
 
 Install from the official package source or artifact bundle supplied with your release. An
-installation command requires the matching release to be available in that source. Native
-release targets are macOS 15+ ARM64 and Linux with glibc 2.28+ on ARM64 or AMD64. These are the
+installation command requires the matching release to be available in that source. Desktop
+release targets are macOS 15+ ARM64 and Linux with glibc 2.28+ on ARM64 or AMD64. The Rust SDK
+also targets ARM64 on iOS 18+ (device and simulator) and Android 12+. These are the
 package build baselines; deployment support depends on the qualification results supplied with
 your release. CUDA text inference requires a package built with CUDA support.
 

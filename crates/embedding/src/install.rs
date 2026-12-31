@@ -456,9 +456,13 @@ fn open_https(url: &Url, start: u64) -> Result<HttpsResponse> {
         .map_err(|error| embedding_io("setting model transfer timeouts", error))?;
 
     let roots = static_roots();
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| embedding_unavailable(format!("configuring model TLS failed: {error}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| embedding_unavailable("model URL host is not a valid TLS server name"))?;
     let connection =

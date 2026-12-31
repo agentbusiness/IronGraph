@@ -24,7 +24,7 @@ class NoticesTests(unittest.TestCase):
         self.metadata = {"packages": [self.package]}
         self.cache = self.root / "cache"
         self.commit = "a" * 40
-        self.std = {"name": "Rust std", "version": "1.94.1", "license": "component terms", "files": []}
+        self.std = {"name": "Rust std", "version": "1.99.1", "license": "component terms", "files": []}
         self.std_patch = patch.object(notices, "_stdlib", return_value=self.std)
         self.std_patch.start()
         self.addCleanup(self.std_patch.stop)
@@ -143,10 +143,10 @@ class NoticesTests(unittest.TestCase):
         docs = self.root / "share/doc/rust"
         docs.mkdir(parents=True)
         (docs / "COPYRIGHT-library.html").write_text("<h1>Rust standard library</h1><pre>Exact component terms</pre>")
-        identity = "rustc 1.94.1\ncommit-hash: " + self.commit + "\nrelease: 1.94.1\n"
+        identity = "rustc 1.99.1\ncommit-hash: " + self.commit + "\nrelease: 1.99.1\n"
         with patch.object(notices.subprocess, "check_output", side_effect=[identity, str(self.root)]):
             record = notices._stdlib()
-        self.assertEqual(record["version"], "1.94.1")
+        self.assertEqual(record["version"], "1.99.1")
         self.assertIn(self.commit, record["source"])
         self.assertIn("Exact component terms", record["files"][0]["text"])
 

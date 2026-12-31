@@ -49,18 +49,11 @@ pub(crate) fn key(prefix: &[u8], ids: &[u64]) -> Vec<u8> {
 }
 
 pub(crate) fn ids(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
-    if bytes.len() != count * 8 {
+    let (parts, remainder) = bytes.as_chunks::<8>();
+    if parts.len() != count || !remainder.is_empty() {
         return Err(corrupt("invalid persistence record key"));
     }
-    bytes
-        .chunks_exact(8)
-        .map(|part| {
-            Ok(u64::from_be_bytes(
-                part.try_into()
-                    .map_err(|_| corrupt("invalid record identifier"))?,
-            ))
-        })
-        .collect()
+    Ok(parts.iter().copied().map(u64::from_be_bytes).collect())
 }
 
 #[cfg(test)]

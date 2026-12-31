@@ -335,7 +335,7 @@ fn record_write(
 pub(crate) fn new_host_root() -> Result<u64> {
     static NEXT_HOST_ROOT: AtomicU64 = AtomicU64::new(1);
     NEXT_HOST_ROOT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |root| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |root| {
             root.checked_add(1)
         })
         .map_err(|_| Error::internal("Metal host page identity overflow"))
@@ -432,7 +432,7 @@ impl Mapping {
         }
         static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
         let root = NEXT_ROOT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Error::internal("Metal allocation identity overflow"))?;
         let mut address = 0;
         // Anonymous demand-zero memory retains the kernel's COW strategy. Named objects
